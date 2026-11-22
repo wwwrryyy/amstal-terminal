@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { ipcService } from "../lib/ipc";
+  import { rowsHaveChanged } from "../lib/terminalMath";
   import type { ColorChannel, HistoricalPriceRow } from "../lib/types";
 
   let {
@@ -21,6 +22,7 @@
 
   let priceRows = $state<HistoricalPriceRow[]>(ipcService.getHistoricalPrices("NVDA", 45));
   let connState = $state<string>(ipcService.connectionState);
+  let activeRequestSeq = 0;
   let unsubscribeStatus: (() => void) | null = null;
   let unsubscribeIpc: (() => void) | null = null;
 
@@ -28,10 +30,17 @@
     const sym = ticker;
     const connected = connState === "CONNECTED";
     if (sym) {
+      const reqId = ++activeRequestSeq;
       priceRows = ipcService.getHistoricalPrices(sym, 45);
       if (connected) {
         ipcService.fetchHistoricalPrices(sym, 45).then((fresh) => {
-          if (fresh && fresh.length > 0 && sym === ticker) priceRows = fresh;
+          if (reqId === activeRequestSeq && sym === ticker) {
+            const latest = ipcService.getHistoricalPrices(sym, 45);
+            const chosen = latest.length > 0 ? latest : fresh;
+            if (chosen && chosen.length > 0) {
+              priceRows = chosen;
+            }
+          }
         });
       }
     }
@@ -44,13 +53,14 @@
     unsubscribeIpc = ipcService.subscribe(() => {
       const sym = ticker;
       const latest = ipcService.getHistoricalPrices(sym, 45);
-      if (latest.length > 0 && latest !== priceRows) {
+      if (latest.length > 0 && rowsHaveChanged(priceRows, latest)) {
         priceRows = latest;
       }
     });
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubscribeStatus) unsubscribeStatus();
     if (unsubscribeIpc) unsubscribeIpc();
   });

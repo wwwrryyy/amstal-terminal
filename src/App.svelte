@@ -95,6 +95,23 @@
     activeTicker = upper;
   }
 
+  function focusSlot(slotIdx: number) {
+    focusedSlot = slotIdx;
+    activeTicker = getSlotTicker(slotIdx);
+  }
+
+  function maximizeSlot(slotIdx: number) {
+    maximizedSlot = slotIdx;
+    focusSlot(slotIdx);
+  }
+
+  function changeSlotChannel(slotIdx: number, ch: ColorChannel) {
+    slotChannels[slotIdx] = ch;
+    if (slotIdx === focusedSlot || slotIdx === maximizedSlot) {
+      activeTicker = getSlotTicker(slotIdx);
+    }
+  }
+
   onMount(() => {
     updateClock();
     clockTimer = setInterval(updateClock, 1000);
@@ -165,8 +182,9 @@
     historyIndex = -1;
 
     // Apply Ticker / Asset Class / Market
+    const targetSlot = maximizedSlot ?? focusedSlot;
     if (parsed.identifier && !STANDALONE_MNEMONICS.has(parsed.identifier)) {
-      setSlotTicker(focusedSlot, parsed.identifier);
+      setSlotTicker(targetSlot, parsed.identifier);
     }
     if (parsed.market) activeMarket = parsed.market.toUpperCase();
     if (parsed.asset_class) activeAssetClass = parsed.asset_class.toUpperCase();
@@ -174,7 +192,7 @@
     // Mnemonic Action
     const m = parsed.mnemonic.toUpperCase();
     if (["GP", "PORT", "HMM", "FA", "DES", "SPLC", "EDGAR", "NEWS", "HP", "ANR", "COPILOT"].includes(m)) {
-      slotFunctions[focusedSlot] = m as FunctionMnemonic;
+      slotFunctions[targetSlot] = m as FunctionMnemonic;
     } else if (m === "GRID" || m === "ALL") {
       maximizedSlot = null;
     } else if (m === "HELP") {
@@ -199,53 +217,54 @@
     }
 
     // Function keys (Bloomberg keyboard style)
+    const hotkeySlot = maximizedSlot ?? focusedSlot;
     if (e.key === "F1") {
       e.preventDefault();
       showHelpModal = !showHelpModal;
     } else if (e.key === "F2") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "GP";
-      omnibarInput = `${getSlotTicker(focusedSlot)} ${activeMarket} <${activeAssetClass}> GP <GO>`;
+      slotFunctions[hotkeySlot] = "GP";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} ${activeMarket} <${activeAssetClass}> GP <GO>`;
     } else if (e.key === "F3") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "PORT";
-      omnibarInput = `${getSlotTicker(focusedSlot)} PORT <GO>`;
+      slotFunctions[hotkeySlot] = "PORT";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} PORT <GO>`;
     } else if (e.key === "F4") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "HMM";
+      slotFunctions[hotkeySlot] = "HMM";
       omnibarInput = `HMM <GO>`;
     } else if (e.key === "F5") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "FA";
-      omnibarInput = `${getSlotTicker(focusedSlot)} FA <GO>`;
+      slotFunctions[hotkeySlot] = "FA";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} FA <GO>`;
     } else if (e.key === "F6") {
       e.preventDefault();
       maximizedSlot = null;
       omnibarInput = `GRID <GO>`;
     } else if (e.key === "F7") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "DES";
-      omnibarInput = `${getSlotTicker(focusedSlot)} DES <GO>`;
+      slotFunctions[hotkeySlot] = "DES";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} DES <GO>`;
     } else if (e.key === "F8") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "SPLC";
-      omnibarInput = `${getSlotTicker(focusedSlot)} SPLC <GO>`;
+      slotFunctions[hotkeySlot] = "SPLC";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} SPLC <GO>`;
     } else if (e.key === "F9") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "EDGAR";
-      omnibarInput = `${getSlotTicker(focusedSlot)} EDGAR <GO>`;
+      slotFunctions[hotkeySlot] = "EDGAR";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} EDGAR <GO>`;
     } else if (e.key === "F10") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "NEWS";
-      omnibarInput = `${getSlotTicker(focusedSlot)} NEWS <GO>`;
+      slotFunctions[hotkeySlot] = "NEWS";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} NEWS <GO>`;
     } else if (e.key === "F11") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "HP";
-      omnibarInput = `${getSlotTicker(focusedSlot)} HP <GO>`;
+      slotFunctions[hotkeySlot] = "HP";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} HP <GO>`;
     } else if (e.key === "F12") {
       e.preventDefault();
-      slotFunctions[focusedSlot] = "COPILOT";
-      omnibarInput = `${getSlotTicker(focusedSlot)} COPILOT <GO>`;
+      slotFunctions[hotkeySlot] = "COPILOT";
+      omnibarInput = `${getSlotTicker(hotkeySlot)} COPILOT <GO>`;
     } else if (e.key === "Escape") {
       if (showHelpModal) {
         showHelpModal = false;
@@ -426,7 +445,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "PORT"}
@@ -435,7 +454,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "HMM"}
@@ -450,7 +469,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "DES"}
@@ -459,7 +478,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "SPLC"}
@@ -468,7 +487,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSelectTicker={(t) => setSlotTicker(maximizedSlot!, t)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
@@ -478,7 +497,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "NEWS"}
@@ -487,7 +506,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "HP"}
@@ -496,7 +515,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "ANR"}
@@ -505,7 +524,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
           />
         {:else if slotFunctions[maximizedSlot] === "COPILOT"}
@@ -514,7 +533,7 @@
             channel={slotChannels[maximizedSlot]}
             isMaximized={true}
             onToggleMaximize={() => (maximizedSlot = null)}
-            onChannelChange={(ch) => (slotChannels[maximizedSlot!] = ch)}
+            onChannelChange={(ch) => changeSlotChannel(maximizedSlot!, ch)}
             onSwitchFunction={(fn) => (slotFunctions[maximizedSlot!] = fn as FunctionMnemonic)}
             onExecuteCommand={(cmd) => executeCommand(cmd)}
           />
@@ -527,10 +546,10 @@
           <!-- Slot Container with Focus Border -->
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
-            onclick={() => (focusedSlot = slotIdx)}
+            onclick={() => focusSlot(slotIdx)}
             onkeydown={(e) => {
               if (e.key === "Enter" || e.key === " ") {
-                focusedSlot = slotIdx;
+                focusSlot(slotIdx);
               }
             }}
             role="region"
@@ -542,8 +561,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "PORT"}
@@ -551,14 +570,14 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "HMM"}
               <RegimePanel
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
                 onSwitchFunction={(fn: string) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "FA"}
@@ -566,8 +585,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "DES"}
@@ -575,8 +594,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "SPLC"}
@@ -584,8 +603,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSelectTicker={(t) => setSlotTicker(slotIdx, t)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
@@ -594,8 +613,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "NEWS"}
@@ -603,8 +622,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "HP"}
@@ -612,8 +631,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "ANR"}
@@ -621,8 +640,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
               />
             {:else if slotFunctions[slotIdx] === "COPILOT"}
@@ -630,8 +649,8 @@
                 ticker={getSlotTicker(slotIdx)}
                 channel={slotChannels[slotIdx]}
                 isMaximized={false}
-                onToggleMaximize={() => (maximizedSlot = slotIdx)}
-                onChannelChange={(ch) => (slotChannels[slotIdx] = ch)}
+                onToggleMaximize={() => maximizeSlot(slotIdx)}
+                onChannelChange={(ch) => changeSlotChannel(slotIdx, ch)}
                 onSwitchFunction={(fn) => (slotFunctions[slotIdx] = fn as FunctionMnemonic)}
                 onExecuteCommand={(cmd) => executeCommand(cmd)}
               />

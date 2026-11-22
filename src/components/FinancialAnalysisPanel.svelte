@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { ipcService } from "../lib/ipc";
+  import { computeRevenueCagrPct } from "../lib/terminalMath";
   import type {
     ColorChannel,
     FinancialFilingMetadata,
@@ -44,14 +45,17 @@
   let activeStatement = $state<StatementType>("INCOME");
   let pitStrict = $state<boolean>(true);
   let selectedFiling = $state<FinancialFilingMetadata | null>(null);
-  let payload = $state<FinancialStatementsPayload | null>(null);
+  let payload = $state.raw<FinancialStatementsPayload | null>(null);
   let connState = $state<string>(ipcService.connectionState);
   let isLoading = $state<boolean>(false);
 
   let unsubIpc: (() => void) | null = null;
   let unsubStatus: (() => void) | null = null;
 
+  let activeRequestSeq = 0;
+
   function loadFinancials(sym: string, strict: boolean) {
+    const reqId = ++activeRequestSeq;
     const cached = ipcService.getFinancials(sym, strict);
     if (cached) {
       payload = cached;
@@ -64,12 +68,14 @@
       ipcService
         .fetchFinancials(sym, strict)
         .then((res) => {
-          if (res && res.ticker === sym.toUpperCase()) {
+          if (reqId === activeRequestSeq && res && res.ticker === sym.toUpperCase()) {
             payload = res;
           }
         })
         .finally(() => {
-          isLoading = false;
+          if (reqId === activeRequestSeq) {
+            isLoading = false;
+          }
         });
     } else {
       isLoading = false;
@@ -79,18 +85,16 @@
   onMount(() => {
     unsubStatus = ipcService.subscribeStatus((st) => {
       connState = st;
-      if (st === "CONNECTED") {
-        loadFinancials(ticker, pitStrict);
-      }
     });
 
     unsubIpc = ipcService.subscribe(() => {
       const updated = ipcService.getFinancials(ticker, pitStrict);
-      if (updated) payload = updated;
+      if (updated && updated !== payload) payload = updated;
     });
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubIpc) unsubIpc();
     if (unsubStatus) unsubStatus();
   });
@@ -127,25 +131,7 @@
     if (!payload || !payload.available || filings.length < 2) return "—";
     const revRow = payload.incomeStatement.find((r) => r.tag === "Revenues");
     if (!revRow) return "—";
-
-    const pts: Array<{ year: number; val: number }> = [];
-    for (const f of filings) {
-      const v = revRow.values[f.period];
-      if (typeof v === "number" && v > 0) {
-        const yMatch = (f.period_end_date || f.period).match(/\d{4}/);
-        if (yMatch) {
-          pts.push({ year: Number(yMatch[0]), val: v });
-        }
-      }
-    }
-    if (pts.length < 2) return "—";
-    pts.sort((a, b) => a.year - b.year);
-    const first = pts[0];
-    const last = pts[pts.length - 1];
-    const span = last.year - first.year;
-    if (span <= 0 || first.val <= 0) return "—";
-    const cagr = (Math.pow(last.val / first.val, 1 / span) - 1) * 100;
-    return `${cagr >= 0 ? "+" : ""}${cagr.toFixed(1)}% (${span}Y)`;
+    return computeRevenueCagrPct(filings, revRow.values);
   });
 
   let restatedFilingsCount = $derived(filings.filter((f) => f.is_restated).length);

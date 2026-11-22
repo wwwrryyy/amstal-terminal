@@ -13,7 +13,7 @@ export interface MacroRegimeData {
     medium_volatility?: number;
     high_volatility?: number;
   };
-  kappa?: number | null; // Macro risk penalty multiplier (0.2 to 1.0)
+  kappa?: number | null; // Macro regime multiplier in [0.25, 0.50]
   transition_matrix?: number[][];
   state_volatilities?: number[];
   stationary_distribution?: number[];
@@ -30,6 +30,11 @@ export interface MacroRegimeData {
 export interface CalibrationData {
   temperature: number;
   calibrated_probabilities: {
+    outperform_buy: number;
+    neutral_hold: number;
+    underperform_sell: number;
+  };
+  prior_probabilities?: {
     outperform_buy: number;
     neutral_hold: number;
     underperform_sell: number;
@@ -80,6 +85,7 @@ export interface TickData {
   high_24h: number;
   low_24h: number;
   timestamp_ms: number;
+  observation_timestamp_ms?: number;
   open?: number;
   high?: number;
   low?: number;
@@ -115,6 +121,12 @@ export interface OHLCVBar {
   low: number;
   close: number;
   volume: number;
+}
+
+export interface CachedCandleSnapshot {
+  bars: OHLCVBar[];
+  fetchedAt: number | null;
+  snapshotMs: number | null;
 }
 
 export interface FinancialMetricRow {
@@ -210,7 +222,7 @@ export interface Form4Transaction {
   insider_name: string;
   relationship: string;
   transaction_code: string;
-  shares: number;
+  shares?: number | null;
   price: number;
   value: number;
   is_10b5_1: boolean;
@@ -260,12 +272,14 @@ export interface HistoricalPriceRow {
   intraday_return: number;
   total_return: number;
   vwap?: number;
+  observation_timestamp_ms?: number;
 }
 
 export interface AnalystRatingsData {
   ticker: string;
   available?: boolean;
   source?: string;
+  snapshot_at?: string | null;
   current_price: number;
   target_mean: number | null;
   target_median: number | null;

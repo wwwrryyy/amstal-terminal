@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount, onDestroy, untrack } from "svelte";
   import {
     createChart,
     ColorType,
@@ -12,6 +12,7 @@
     type Time,
   } from "lightweight-charts";
   import { ipcService } from "../lib/ipc";
+  import { buildLiveBarTickEntry, mergeBarrierAutoscale, mergeLiveTickIntoBars, pruneLiveBarObservations, reconcileSnapshotWithLiveBars, recordLiveBarObservation, type LiveBarObservation } from "../lib/terminalMath";
   import type { ColorChannel, OHLCVBar, QARESignalFrame, TickData } from "../lib/types";
 
   let {
@@ -71,8 +72,8 @@
   } | null>(null);
 
   // Active signal & tick
-  let currentSignal = $state<QARESignalFrame | null>(ipcService.getSignal("NVDA"));
-  let currentTick = $state<TickData | null>(ipcService.getTick("NVDA"));
+  let currentSignal = $state.raw<QARESignalFrame | null>(ipcService.getSignal("NVDA"));
+  let currentTick = $state.raw<TickData | null>(ipcService.getTick("NVDA"));
   let connState = $state<string>(ipcService.connectionState);
   let isLoading = $state<boolean>(false);
 
@@ -87,7 +88,7 @@
   let resizeObserver: ResizeObserver | null = null;
   let unsubscribeIpc: (() => void) | null = null;
   let unsubscribeStatus: (() => void) | null = null;
-  let bars = $state<OHLCVBar[]>([]);
+  let bars = $state.raw<OHLCVBar[]>([]);
 
   function initChart() {
     if (!chartContainer) return;
@@ -159,16 +160,15 @@
         const res = original();
         if (showBarriers && currentSignal?.execution_recommendation) {
           const rec = currentSignal.execution_recommendation;
-          const tp = rec.dynamic_take_profit;
-          const sl = rec.dynamic_stop_loss;
-          if (tp > 0 && sl > 0 && tp > sl && res?.priceRange) {
-            const maxP = Math.max(res.priceRange.maxValue, tp * 1.015);
-            const minP = Math.min(res.priceRange.minValue, sl * 0.985);
+          const expanded = mergeBarrierAutoscale(
+            res?.priceRange,
+            rec.dynamic_take_profit,
+            rec.dynamic_stop_loss,
+            0.015
+          );
+          if (expanded) {
             return {
-              priceRange: {
-                minValue: minP,
-                maxValue: maxP,
-              },
+              priceRange: expanded,
               margins: res?.margins,
             };
           }
@@ -243,55 +243,74 @@
     resizeObserver.observe(chartContainer);
   }
 
-  let activeLoadKey = "";
+  let activeLoadSeq = 0;
+  let activeFetchAtMs = 0;
+  let activeSnapshotMs = 0;
+  let activeSeriesKey = "";
+  let liveBarObs = new Map<string | number, LiveBarObservation>();
+  let lastAppliedSourceBars: OHLCVBar[] | null = null;
 
-  function mergeLiveTickIntoBars(targetBars: OHLCVBar[], tick: TickData | null, tf: "1H" | "4H" | "1D"): OHLCVBar[] {
-    if (targetBars.length === 0 || !tick || tick.price <= 0) return targetBars;
-    const out = targetBars.map((b) => ({ ...b }));
-    const last = out[out.length - 1];
-
-    if (tf === "1D" && typeof last.time === "string") {
-      const tickDate = tick.date || new Date(tick.timestamp_ms || Date.now()).toISOString().slice(0, 10);
-      if (tickDate > last.time) {
-        out.push({
-          time: tickDate,
-          open: tick.open ?? last.close,
-          high: Math.max(tick.high ?? tick.price, tick.price, tick.open ?? tick.price),
-          low: Math.min(tick.low ?? tick.price, tick.price, tick.open ?? tick.price),
-          close: tick.price,
-          volume: tick.volume ?? 0,
-        });
-      } else if (tickDate === last.time) {
-        last.high = Math.max(last.high, tick.price, tick.high ?? tick.price);
-        last.low = Math.min(last.low, tick.price, tick.low ?? tick.price);
-        last.close = tick.price;
-        if (tick.volume > 0) last.volume = Math.max(last.volume, tick.volume);
-      }
-    } else if (tf !== "1D" && typeof last.time === "number") {
-      const bucketWidth = tf === "4H" ? 14400 : 3600;
-      const tickSec = Math.floor((tick.timestamp_ms || Date.now()) / 1000);
-      const bucket = bucketWidth * Math.floor(tickSec / bucketWidth);
-      if (bucket > last.time) {
-        out.push({
-          time: bucket,
-          open: last.close,
-          high: tick.price,
-          low: tick.price,
-          close: tick.price,
-          volume: tick.volume ?? 0,
-        });
-      } else if (bucket === last.time) {
-        last.high = Math.max(last.high, tick.price);
-        last.low = Math.min(last.low, tick.price);
-        last.close = tick.price;
+  function hasSourceBarsChanged(prev: OHLCVBar[] | null, next: OHLCVBar[]): boolean {
+    if (!prev || prev.length !== next.length) return true;
+    for (let i = 0; i < next.length; i++) {
+      const a = prev[i];
+      const b = next[i];
+      if (
+        a.time !== b.time ||
+        a.open !== b.open ||
+        a.high !== b.high ||
+        a.low !== b.low ||
+        a.close !== b.close ||
+        a.volume !== b.volume
+      ) {
+        return true;
       }
     }
-    return out;
+    return false;
   }
 
-  function applyBarsToSeries(newBars: OHLCVBar[]) {
+  function recordTickContribution(targetBar: OHLCVBar, tick: TickData, openedBar: boolean) {
+    const entry = buildLiveBarTickEntry(targetBar, tick, timeframe, openedBar);
+    if (entry) {
+      recordLiveBarObservation(liveBarObs, targetBar.time, entry);
+    }
+  }
+
+  function applyBarsToSeries(
+    newBars: OHLCVBar[],
+    fetchedAtMs?: number | null,
+    snapshotTimestampMs?: number | null,
+    fitViewport: boolean = true
+  ) {
     if (!candleSeries || !volumeSeries || !chart) return;
-    bars = mergeLiveTickIntoBars(newBars, currentTick, timeframe);
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    pendingCandleUpdate = null;
+    lastAppliedSourceBars = newBars.length > 0 ? newBars : null;
+    activeFetchAtMs = fetchedAtMs && Number.isFinite(fetchedAtMs) ? fetchedAtMs : 0;
+    activeSnapshotMs = snapshotTimestampMs && Number.isFinite(snapshotTimestampMs) ? snapshotTimestampMs : 0;
+    if (newBars.length > 0 && currentTick && currentTick.price > 0) {
+      const seedMerged = mergeLiveTickIntoBars(newBars, currentTick, timeframe, {
+        snapshotTimestampMs: activeSnapshotMs > 0 ? activeSnapshotMs : undefined,
+      });
+      if (seedMerged !== newBars) {
+        const prevLastTime = newBars[newBars.length - 1].time;
+        const seededLast = seedMerged[seedMerged.length - 1];
+        const openedBar = seedMerged.length > newBars.length || seededLast.time !== prevLastTime;
+        recordTickContribution(seededLast, currentTick, openedBar);
+      }
+    }
+    const mergedBars = reconcileSnapshotWithLiveBars(
+      newBars,
+      currentTick,
+      timeframe,
+      liveBarObs,
+      activeSnapshotMs
+    );
+    pruneLiveBarObservations(liveBarObs, activeSnapshotMs);
+    bars = mergedBars;
 
     if (bars.length === 0) {
       candleSeries.setData([]);
@@ -322,36 +341,72 @@
     }
 
     renderTripleBarriers();
-    chart.timeScale().fitContent();
+    if (fitViewport) {
+      chart.timeScale().fitContent();
+    }
+  }
+
+  function applySnapIfNewerOrChanged(
+    nextBars: OHLCVBar[],
+    fetchedAt: number | null | undefined,
+    snapshotMs: number | null | undefined
+  ) {
+    const hadBars = bars.length > 0;
+    const needsReload =
+      hasSourceBarsChanged(lastAppliedSourceBars, nextBars) ||
+      !hadBars ||
+      (snapshotMs != null && Number.isFinite(snapshotMs) && snapshotMs > activeSnapshotMs);
+    if (needsReload) {
+      applyBarsToSeries(nextBars, fetchedAt, snapshotMs, !hadBars);
+    } else if (fetchedAt != null && Number.isFinite(fetchedAt) && fetchedAt > activeFetchAtMs) {
+      activeFetchAtMs = fetchedAt;
+    }
   }
 
   function loadData() {
     if (!candleSeries || !volumeSeries || !chart) return;
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    pendingCandleUpdate = null;
     const count = 90;
-    const reqKey = `${ticker.toUpperCase()}:${timeframe}`;
-    activeLoadKey = reqKey;
+    const reqSeq = ++activeLoadSeq;
+    const reqSym = ticker.toUpperCase();
+    const reqTf = timeframe;
+    const seriesKey = `${reqSym}:${reqTf}`;
+    if (seriesKey !== activeSeriesKey) {
+      activeSeriesKey = seriesKey;
+      liveBarObs.clear();
+    }
 
-    const cachedLive = ipcService.getCachedHistoricalCandles(ticker, timeframe);
-    if (cachedLive && cachedLive.length > 0) {
+    const cachedSnap = ipcService.getCachedHistoricalCandlesSnapshot(reqSym, reqTf, count);
+    if (cachedSnap && cachedSnap.bars.length > 0) {
       isLoading = false;
-      applyBarsToSeries(cachedLive);
+      applyBarsToSeries(cachedSnap.bars, cachedSnap.fetchedAt, cachedSnap.snapshotMs, true);
     } else {
-      applyBarsToSeries([]);
+      applyBarsToSeries([], null, null, true);
     }
 
     if (ipcService.connectionState === "CONNECTED") {
-      if (!cachedLive || cachedLive.length === 0) {
+      if (!cachedSnap || cachedSnap.bars.length === 0) {
         isLoading = true;
       }
       ipcService
-        .fetchHistoricalCandles(ticker, timeframe, count)
+        .fetchHistoricalCandles(reqSym, reqTf, count)
         .then((liveBars) => {
-          if (liveBars && liveBars.length > 0 && activeLoadKey === reqKey) {
-            applyBarsToSeries(liveBars);
+          if (activeLoadSeq === reqSeq) {
+            const snap = ipcService.getCachedHistoricalCandlesSnapshot(reqSym, reqTf, count);
+            if (snap && snap.bars.length > 0) {
+              applySnapIfNewerOrChanged(snap.bars, snap.fetchedAt, snap.snapshotMs);
+            } else if (liveBars && liveBars.length > 0) {
+              const meta = ipcService.getCandleSnapshotMetadata(liveBars);
+              applySnapIfNewerOrChanged(liveBars, meta.fetchedAt, meta.snapshotMs);
+            }
           }
         })
         .finally(() => {
-          if (activeLoadKey === reqKey) {
+          if (activeLoadSeq === reqSeq) {
             isLoading = false;
           }
         });
@@ -430,6 +485,9 @@
       return;
     }
 
+    const hadBarriers = lastTpPrice > 0 && lastSlPrice > 0;
+    const prevTp = lastTpPrice;
+    const prevSl = lastSlPrice;
     const entryPrice = rec.entry_price;
     const tpPrice = rec.dynamic_take_profit;
     const slPrice = rec.dynamic_stop_loss;
@@ -507,20 +565,27 @@
       candleSeries.setMarkers(markers);
       lastMarkerTime = barTime;
     }
+    if ((!hadBarriers || tpPrice > prevTp || (prevSl > 0 && slPrice < prevSl)) && chart) {
+      chart.priceScale("right").applyOptions({ autoScale: true });
+    }
   }
 
-  // Effect to react to ticker & connection changes
+  // Effect to react cleanly to ticker, timeframe & connection changes without tracking live ticks
   $effect(() => {
     const sym = ticker;
+    const _tf = timeframe;
     const connected = connState === "CONNECTED";
+    void _tf;
     if (sym) {
-      currentSignal = ipcService.getSignal(sym);
-      currentTick = ipcService.getTick(sym);
-      loadData();
-      if (connected) {
-        ipcService.fetchSignal(sym);
-        ipcService.fetchTick(sym);
-      }
+      untrack(() => {
+        currentSignal = ipcService.getSignal(sym);
+        currentTick = ipcService.getTick(sym);
+        loadData();
+        if (connected) {
+          ipcService.fetchSignal(sym);
+          ipcService.fetchTick(sym);
+        }
+      });
     }
   });
 
@@ -534,40 +599,49 @@
         currentTick = newTick;
         if (candleSeries && bars.length > 0 && newTick.price > 0) {
           const prevLen = bars.length;
-          const prevLastTime = bars[bars.length - 1].time;
-          bars = mergeLiveTickIntoBars(bars, newTick, timeframe);
-          const updatedLast = bars[bars.length - 1];
-          const appended = bars.length > prevLen || updatedLast.time !== prevLastTime;
-          if (appended || updatedLast.time === prevLastTime) {
-            scheduleCandleUpdate(
-              {
-                time: updatedLast.time as Time,
-                open: updatedLast.open,
-                high: updatedLast.high,
-                low: updatedLast.low,
-                close: updatedLast.close,
-              },
-              {
-                time: updatedLast.time as Time,
-                value: updatedLast.volume ?? 0,
-                color: updatedLast.close >= updatedLast.open ? "rgba(0, 230, 118, 0.25)" : "rgba(255, 51, 102, 0.25)",
+          const prevLast = bars[bars.length - 1];
+          const nextBars = mergeLiveTickIntoBars(bars, newTick, timeframe, {
+            snapshotTimestampMs: activeSnapshotMs > 0 ? activeSnapshotMs : undefined,
+          });
+          if (nextBars !== bars) {
+            bars = nextBars;
+            const updatedLast = bars[bars.length - 1];
+            const appended = bars.length > prevLen || updatedLast.time !== prevLast.time;
+            const changed =
+              appended ||
+              updatedLast.open !== prevLast.open ||
+              updatedLast.high !== prevLast.high ||
+              updatedLast.low !== prevLast.low ||
+              updatedLast.close !== prevLast.close ||
+              updatedLast.volume !== prevLast.volume;
+            recordTickContribution(updatedLast, newTick, appended);
+            if (changed) {
+              scheduleCandleUpdate(
+                {
+                  time: updatedLast.time as Time,
+                  open: updatedLast.open,
+                  high: updatedLast.high,
+                  low: updatedLast.low,
+                  close: updatedLast.close,
+                },
+                {
+                  time: updatedLast.time as Time,
+                  value: updatedLast.volume ?? 0,
+                  color: updatedLast.close >= updatedLast.open ? "rgba(0, 230, 118, 0.25)" : "rgba(255, 51, 102, 0.25)",
+                }
+              );
+              if (appended) {
+                renderTripleBarriers();
               }
-            );
-            if (appended) {
-              renderTripleBarriers();
             }
           }
         }
       } else {
-        // Re-check cached live bars after hydrateFromLiveEngine / fetchHistoricalCandles
-        const cachedLive = ipcService.getCachedHistoricalCandles(sym, timeframe);
-        if (cachedLive && cachedLive.length > 0) {
-          const cachedLast = cachedLive[cachedLive.length - 1].time;
-          const currentLast = bars.length > 0 ? bars[bars.length - 1].time : null;
-          if (cachedLast !== currentLast || cachedLive.length !== bars.length) {
-            isLoading = false;
-            applyBarsToSeries(cachedLive);
-          }
+        // Re-check cached live bars atomically without discarding live intrabar extrema on fetchedAt-only refreshes
+        const snap = ipcService.getCachedHistoricalCandlesSnapshot(sym, timeframe, 90);
+        if (snap && snap.bars.length > 0) {
+          isLoading = false;
+          applySnapIfNewerOrChanged(snap.bars, snap.fetchedAt, snap.snapshotMs);
         }
       }
       if (frame.signals && frame.signals[sym]) {
@@ -577,19 +651,17 @@
     });
 
     unsubscribeStatus = ipcService.subscribeStatus((st) => {
-      const prev = connState;
       connState = st;
-      if (st === "CONNECTED" && prev !== "CONNECTED") {
-        loadData();
-      }
     });
   });
 
   onDestroy(() => {
+    activeLoadSeq += 1;
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
+    pendingCandleUpdate = null;
     if (unsubscribeIpc) unsubscribeIpc();
     if (unsubscribeStatus) unsubscribeStatus();
     if (resizeObserver) resizeObserver.disconnect();
@@ -622,7 +694,6 @@
 
   function handleTimeframeChange(tf: "1H" | "4H" | "1D") {
     timeframe = tf;
-    loadData();
   }
 </script>
 

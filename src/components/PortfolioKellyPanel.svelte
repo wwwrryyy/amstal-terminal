@@ -1,6 +1,12 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { ipcService } from "../lib/ipc";
+  import {
+    calcAdjustedKellyAllocPct,
+    calcExpectedGrowthPct,
+    formatExecutionRationale,
+    resolveMacroKappa,
+  } from "../lib/terminalMath";
   import type { ColorChannel, QARESignalFrame } from "../lib/types";
 
   let {
@@ -34,31 +40,40 @@
     onChannelChange(channels[nextIdx]);
   }
 
-  let signal = $state<QARESignalFrame | null>(ipcService.getSignal("NVDA"));
+  let signal = $state.raw<QARESignalFrame | null>(null);
   let connState = $state<string>(ipcService.connectionState);
   let kellyMultiplier = $state<number>(0.5); // Half-Kelly default (institutional standard)
   let isLoading = $state<boolean>(false);
+  let activeRequestSeq = 0;
   let unsubscribeIpc: (() => void) | null = null;
   let unsubscribeStatus: (() => void) | null = null;
 
   $effect(() => {
-    const sym = ticker;
+    const sym = (ticker ?? "").trim().toUpperCase();
     const connected = connState === "CONNECTED";
     if (sym) {
+      const reqId = ++activeRequestSeq;
       const cached = ipcService.getSignal(sym);
       signal = cached;
       if (connected) {
         if (!cached) isLoading = true;
-        Promise.all([ipcService.fetchSignal(sym), ipcService.fetchPortfolio()])
-          .then(([freshSig]) => {
-            if (freshSig && sym === ticker) signal = freshSig;
+        ipcService
+          .fetchSignal(sym)
+          .then((freshSig) => {
+            if (reqId === activeRequestSeq && freshSig && freshSig.ticker.toUpperCase() === sym) {
+              signal = freshSig;
+            }
           })
           .finally(() => {
-            if (sym === ticker) isLoading = false;
+            if (reqId === activeRequestSeq) isLoading = false;
           });
       } else {
         isLoading = false;
       }
+    } else {
+      activeRequestSeq += 1;
+      signal = null;
+      isLoading = false;
     }
   });
 
@@ -68,7 +83,11 @@
     });
 
     unsubscribeIpc = ipcService.subscribe((frame) => {
-      const sym = ticker.toUpperCase();
+      const sym = (ticker ?? "").trim().toUpperCase();
+      if (!sym) {
+        signal = null;
+        return;
+      }
       if (frame.signals && frame.signals[sym]) {
         signal = frame.signals[sym];
       } else {
@@ -79,91 +98,114 @@
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubscribeIpc) unsubscribeIpc();
     if (unsubscribeStatus) unsubscribeStatus();
   });
 
   // Derived Kelly calculations strictly from live QARE-MM signal
+  let normAction = $derived(signal?.execution_recommendation?.action?.trim().toUpperCase() ?? "");
+  let hasRecommendation = $derived(normAction === "BUY" || normAction === "SELL" || normAction === "HOLD");
+  let isUnreadySignal = $derived(
+    Boolean(signal?.execution_mode?.includes("UNREADY") || signal?.winning_engine === "NONE")
+  );
+  let displayAction = $derived(
+    !signal ? "—" : isUnreadySignal ? "HOLD" : !hasRecommendation ? "UNAVAILABLE" : normAction
+  );
+  let displayConviction = $derived(
+    !signal || !hasRecommendation ? "—" : signal.execution_recommendation!.conviction_tier
+  );
   let unconstrainedKelly = $derived(signal?.execution_recommendation?.unconstrained_kelly_pct ?? 0);
   let l1NormBase = $derived(signal?.execution_recommendation?.l1_normalized_portfolio_allocation_pct ?? 0);
-  // Synchronized with HMM dynamic multiplier formula: 0.85 * (1 - 0.80 * P(S_2)) * (1 - 0.20 * P(S_1))
-  let kappa = $derived.by(() => {
-    if (!signal) return null;
-    if (typeof signal.macro_regime?.kappa === "number" && Number.isFinite(signal.macro_regime.kappa)) {
-      return +signal.macro_regime.kappa.toFixed(2);
-    }
-    const fp = signal.macro_regime?.filtered_probabilities;
-    if (fp && typeof fp.high_volatility === "number" && typeof fp.medium_volatility === "number") {
-      return +(0.85 * (1 - 0.80 * fp.high_volatility) * (1 - 0.20 * fp.medium_volatility)).toFixed(2);
-    }
-    return null;
-  });
-  let isBuyAction = $derived(signal?.execution_recommendation?.action === "BUY");
+  let kappa = $derived(resolveMacroKappa(signal?.macro_regime));
+  let isBuyAction = $derived(displayAction === "BUY");
 
-  // Concave institutional Kelly weight capped cleanly at 25% max single-name exposure (0% if non-BUY in LONG_ONLY)
+  // Scales engine L1 weight by fractional multiplier relative to Half-Kelly (0.50), capped at 15% PRD hard cap
   let finalAllocPct = $derived.by(() => {
-    if (!signal || !isBuyAction) return 0.0;
-    const effKappa = kappa ?? 0.85;
-    const scale = (kellyMultiplier / 0.5) * (effKappa / 0.85);
-    const rawScaled = l1NormBase * scale;
-    return +Math.min(25.0, Math.max(0.0, rawScaled)).toFixed(2);
+    if (!signal || !hasRecommendation) return 0.0;
+    return calcAdjustedKellyAllocPct(
+      l1NormBase,
+      displayAction,
+      kellyMultiplier,
+      signal.execution_mode ?? "LONG_ONLY"
+    );
   });
 
   // Clear execution rationale explaining why action is BUY, SELL, or HOLD
   let executionRationale = $derived.by(() => {
     if (!signal) return "";
-    if (signal.execution_mode?.includes("UNREADY") || signal.winning_engine === "NONE") {
-      return "UNREADY: Model checkpoint or calibrated features missing (neutral HOLD enforced).";
-    }
-    const act = signal.execution_recommendation.action;
-    const pBuy = signal.calibration.calibrated_probabilities.outperform_buy;
-    const pSell = signal.calibration.calibrated_probabilities.underperform_sell;
-    const frictionBps = signal.execution_recommendation.estimated_round_trip_cost_bps ?? 15;
-
-    if (act === "HOLD") {
-      return `HOLD RATIONALE: Edge (+${((pBuy - 0.45) * 100).toFixed(2)}%) below ${frictionBps} bps friction hurdle`;
-    } else if (act === "BUY") {
-      return `ALLOCATE RATIONALE: Bull posterior ${(pBuy * 100).toFixed(1)}% exceeds hurdle; Kelly sized with κ=${(kappa ?? 0).toFixed(2)} haircut`;
-    } else {
-      return `EXIT RATIONALE: Downside posterior ${(pSell * 100).toFixed(1)}% > 35.0% threshold`;
-    }
+    const rec = signal.execution_recommendation;
+    const cp = signal.calibration?.calibrated_probabilities;
+    return formatExecutionRationale({
+      action: normAction || rec?.action,
+      hasRecommendation: Boolean(rec),
+      winningEngine: signal.winning_engine,
+      executionMode: signal.execution_mode,
+      unconstrainedKellyPct: unconstrainedKelly,
+      pBuy: cp?.outperform_buy,
+      pSell: cp?.underperform_sell,
+      frictionBps: rec?.estimated_round_trip_cost_bps ?? 15,
+      kappa,
+    });
   });
 
-  // Expected growth rate g(f) decomposed strictly from positive backend barriers
-  let horizonDays = $derived(signal?.horizon_days || 10);
-  let tradesPerYear = $derived(252 / horizonDays);
+  function formatPosteriorPct(val: number | undefined | null): string {
+    return typeof val === "number" && Number.isFinite(val) ? `${(val * 100).toFixed(1)}%` : "—";
+  }
 
-  let expectedSleeveGrowth = $derived.by<string | null>(() => {
-    if (!signal) return null;
-    const rec = signal.execution_recommendation;
-    const entry = rec.entry_price;
-    const tp = rec.dynamic_take_profit;
-    const sl = rec.dynamic_stop_loss;
-    if (!(entry > 0) || !(tp > entry) || !(sl > 0 && sl < entry)) {
+  function formatSignedGrowth(pct: number | null): string | null {
+    if (pct === null || !Number.isFinite(pct)) return null;
+    const rounded = +pct.toFixed(2);
+    return `${rounded >= 0 ? "+" : ""}${rounded.toFixed(2)}%`;
+  }
+
+  function computeGrowthForWeight(weightPct: number): string | null {
+    if (!signal || signal.execution_mode?.includes("UNREADY") || signal.winning_engine === "NONE") {
       return null;
     }
-    const pBuy = signal.calibration.calibrated_probabilities.outperform_buy;
-    const pSell = signal.calibration.calibrated_probabilities.underperform_sell;
-    const rWin = Math.max(0.001, (tp - entry) / entry);
-    const rLoss = Math.min(0.99, Math.max(0.001, (entry - sl) / entry));
-    const friction = (rec.estimated_round_trip_cost_bps ?? 15) / 10000;
+    const rec = signal.execution_recommendation;
+    const cp = signal.calibration?.calibrated_probabilities;
+    if (!rec || !cp) return null;
+    return formatSignedGrowth(
+      calcExpectedGrowthPct({
+        entryPrice: rec.entry_price,
+        takeProfit: rec.dynamic_take_profit,
+        stopLoss: rec.dynamic_stop_loss,
+        pBuy: cp.outperform_buy,
+        pHold: cp.neutral_hold,
+        pSell: cp.underperform_sell,
+        frictionBps: rec.estimated_round_trip_cost_bps ?? 15,
+        horizonDays,
+        weightPct,
+        priorProbs: signal.calibration?.prior_probabilities,
+      })
+    );
+  }
 
-    const sleeveBuy = pBuy * Math.log(1 + rWin);
-    const sleeveSell = pSell * Math.log(1 - rLoss);
-    const g = (sleeveBuy + sleeveSell - friction) * tradesPerYear * 100;
-    return Math.max(0, g).toFixed(1);
+  // Concave multi-outcome expected log-wealth growth g(f)
+  let horizonDays = $derived(signal?.horizon_days || 10);
+
+  let expectedSleeveGrowth = $derived.by<string | null>(() => {
+    if (!signal || !hasRecommendation || isUnreadySignal) {
+      return null;
+    }
+    const rec = signal.execution_recommendation;
+    let activeSleevePct = 0;
+    if (normAction === "BUY") {
+      activeSleevePct = Math.abs(unconstrainedKelly);
+    } else if (signal.execution_mode === "LONG_SHORT" && normAction === "SELL") {
+      activeSleevePct = -Math.abs(unconstrainedKelly);
+    }
+    return computeGrowthForWeight(activeSleevePct);
   });
 
   let missingModalities = $derived(signal?.data_integrity?.missing_modalities ?? []);
 
   let expectedPortfolioGrowth = $derived.by<string | null>(() => {
-    if (signal?.execution_mode?.includes("UNREADY") || signal?.winning_engine === "NONE") {
+    if (!signal || !hasRecommendation || isUnreadySignal) {
       return null;
     }
-    if (!isBuyAction || finalAllocPct <= 0 || expectedSleeveGrowth === null) return "0.00";
-    const sleeveVal = parseFloat(expectedSleeveGrowth);
-    const portGrowth = (finalAllocPct / 100) * sleeveVal;
-    return Math.max(0, portGrowth).toFixed(2);
+    return finalAllocPct === 0 ? "+0.00%" : computeGrowthForWeight(finalAllocPct);
   });
 
   let factorEntries = $derived(signal?.signal_breakdown ? Object.entries(signal.signal_breakdown) : []);
@@ -174,7 +216,7 @@
     overnight_return_rank: { label: "Overnight Return Rank", group: "Technical / Momentum", min: -1, max: 1 },
     intraday_return_rank: { label: "Intraday Return Rank", group: "Technical / Momentum", min: -1, max: 1 },
     closing_power_rank: { label: "Closing Power Rank", group: "Technical / Momentum", min: -1, max: 1 },
-    amihud_illiquidity_rank: { label: "Amihud Illiquidity (Neg)", group: "Market Microstructure", min: -1, max: 1 },
+    amihud_illiquidity_rank: { label: "Amihud Illiquidity Z-Rank", group: "Market Microstructure", min: -1, max: 1 },
     decayed_finbert_sentiment: { label: "Decayed FinBERT Sentiment", group: "NLP / Alternative Alpha", min: -1, max: 1 },
     decayed_form4_insider_cluster: { label: "Form 4 Insider Cluster", group: "NLP / Alternative Alpha", min: -1, max: 1 },
     decayed_pead_shock: { label: "PEAD Earnings Shock Drift", group: "Fundamental & Filing", min: -1, max: 1 },
@@ -262,16 +304,18 @@
           <span class="text-2xs text-[#5E6D82]">EXECUTION ACTION</span>
           <div class="flex items-center gap-2 mt-1">
             <span
-              class="px-2 py-0.5 text-xs font-bold rounded {signal.execution_recommendation.action === 'BUY'
+              class="px-2 py-0.5 text-xs font-bold rounded {displayAction === 'BUY'
                 ? 'bg-[#00FF66]/20 text-[#00FF66] border border-[#00FF66]/40'
-                : signal.execution_recommendation.action === 'SELL'
+                : displayAction === 'SELL'
                   ? 'bg-[#FF3344]/20 text-[#FF3344] border border-[#FF3344]/40'
-                  : 'bg-[#FFB000]/20 text-[#FFB000] border border-[#FFB000]/40'}"
+                  : displayAction === 'UNAVAILABLE'
+                    ? 'bg-[#5E6D82]/20 text-[#8B98A5] border border-[#5E6D82]/40'
+                    : 'bg-[#FFB000]/20 text-[#FFB000] border border-[#FFB000]/40'}"
             >
-              {signal.execution_recommendation.action}
+              {displayAction}
             </span>
             <span class="text-2xs font-semibold text-[#00D2FF]">
-              {signal.execution_recommendation.conviction_tier}
+              {displayConviction}
             </span>
           </div>
           <span class="text-2xs text-[#5E6D82] mt-1 font-mono">
@@ -293,18 +337,18 @@
 
         <!-- Calibrated Probabilities -->
         <div class="flex flex-col justify-between border-r border-[#172033] pr-2">
-          <span class="text-2xs text-[#5E6D82]">CALIBRATED POSTERIOR (T={signal.calibration.temperature})</span>
+          <span class="text-2xs text-[#5E6D82]">CALIBRATED POSTERIOR (T={signal.calibration?.temperature ?? "—"})</span>
           <div class="flex items-center gap-1.5 mt-1 font-mono text-2xs">
-            <span class="text-[#00FF66]">P(B): {(signal.calibration.calibrated_probabilities.outperform_buy * 100).toFixed(1)}%</span>
+            <span class="text-[#00FF66]">P(B): {formatPosteriorPct(signal.calibration?.calibrated_probabilities?.outperform_buy)}</span>
             <span class="text-[#5E6D82]">|</span>
-            <span class="text-[#FFB000]">P(H): {(signal.calibration.calibrated_probabilities.neutral_hold * 100).toFixed(1)}%</span>
+            <span class="text-[#FFB000]">P(H): {formatPosteriorPct(signal.calibration?.calibrated_probabilities?.neutral_hold)}</span>
             <span class="text-[#5E6D82]">|</span>
-            <span class="text-[#FF3344]">P(S): {(signal.calibration.calibrated_probabilities.underperform_sell * 100).toFixed(1)}%</span>
+            <span class="text-[#FF3344]">P(S): {formatPosteriorPct(signal.calibration?.calibrated_probabilities?.underperform_sell)}</span>
           </div>
           <div class="w-full bg-[#121824] h-1.5 rounded-full overflow-hidden flex mt-1">
-            <div style="width: {signal.calibration.calibrated_probabilities.outperform_buy * 100}%" class="bg-[#00FF66] h-full"></div>
-            <div style="width: {signal.calibration.calibrated_probabilities.neutral_hold * 100}%" class="bg-[#FFB000] h-full"></div>
-            <div style="width: {signal.calibration.calibrated_probabilities.underperform_sell * 100}%" class="bg-[#FF3344] h-full"></div>
+            <div style="width: {(signal.calibration?.calibrated_probabilities?.outperform_buy ?? 0) * 100}%" class="bg-[#00FF66] h-full"></div>
+            <div style="width: {(signal.calibration?.calibrated_probabilities?.neutral_hold ?? 0) * 100}%" class="bg-[#FFB000] h-full"></div>
+            <div style="width: {(signal.calibration?.calibrated_probabilities?.underperform_sell ?? 0) * 100}%" class="bg-[#FF3344] h-full"></div>
           </div>
         </div>
 
@@ -312,13 +356,13 @@
         <div class="flex flex-col justify-between">
           <span class="text-2xs text-[#5E6D82]">EXPECTED GROWTH g(f)</span>
           <div class="flex items-baseline gap-1 mt-1 font-mono">
-            <span class="text-sm font-bold {expectedPortfolioGrowth !== null ? 'text-[#00FF66]' : 'text-[#8B98A5]'}">
-              {expectedPortfolioGrowth !== null ? `+${expectedPortfolioGrowth}%` : "N/A"}
+            <span class="text-sm font-bold {expectedPortfolioGrowth === null ? 'text-[#8B98A5]' : expectedPortfolioGrowth.startsWith('-') ? 'text-[#FF3344]' : 'text-[#00FF66]'}">
+              {expectedPortfolioGrowth !== null ? expectedPortfolioGrowth : "N/A"}
             </span>
             <span class="text-2xs text-[#5E6D82]">port. ann.</span>
           </div>
           <div class="text-3xs text-[#5E6D82] font-mono truncate">
-            Sleeve: <strong class="text-[#00D2FF]">{expectedSleeveGrowth !== null ? `+${expectedSleeveGrowth}%` : "N/A"}</strong> | Fric: <strong class="text-[#E6EDF5]">{signal.execution_recommendation.estimated_round_trip_cost_bps} bps</strong>
+            Sleeve: <strong class="text-[#00D2FF]">{expectedSleeveGrowth !== null ? expectedSleeveGrowth : "N/A"}</strong> | Fric: <strong class="text-[#E6EDF5]">{signal.execution_recommendation?.estimated_round_trip_cost_bps ?? 15} bps</strong>
           </div>
         </div>
       </div>
@@ -326,7 +370,7 @@
       <!-- Dedicated One-Line Rationale Strip -->
       <div class="pt-1.5 border-t border-[#172033] flex items-center justify-between text-2xs font-mono">
         <div class="flex items-center gap-1.5">
-          <span class={signal.execution_recommendation.action === 'BUY' ? 'text-[#00FF66]' : signal.execution_recommendation.action === 'SELL' ? 'text-[#FF3344]' : 'text-[#FFB000]'}>●</span>
+          <span class={displayAction === 'BUY' ? 'text-[#00FF66]' : displayAction === 'SELL' ? 'text-[#FF3344]' : 'text-[#FFB000]'}>●</span>
           <span class="text-[#E6EDF5] font-semibold">{executionRationale}</span>
         </div>
         <div class="text-[#5E6D82] text-3xs">

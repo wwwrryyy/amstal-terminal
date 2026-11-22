@@ -19,31 +19,59 @@
     onSwitchFunction?: (mnemonic: string) => void;
   } = $props();
 
-  let master = $state<SecurityMasterData | null>(ipcService.getSecurityMaster("NVDA"));
+  const initialMaster = ipcService.getSecurityMaster("NVDA");
+  let master = $state.raw<SecurityMasterData | null>(initialMaster);
+  let masterSig = initialMaster ? JSON.stringify(initialMaster) : "";
   let currentPrice = $state<number>(ipcService.getTick("NVDA")?.price ?? 0);
   let connState = $state<string>(ipcService.connectionState);
   let isLoading = $state<boolean>(false);
+  let activeRequestSeq = 0;
   let unsubscribeIpc: (() => void) | null = null;
   let unsubscribeStatus: (() => void) | null = null;
+
+  function applyMasterIfChanged(next: SecurityMasterData | null) {
+    if (!next) {
+      if (master !== null) {
+        masterSig = "";
+        master = null;
+      }
+      return;
+    }
+    const nextSig = JSON.stringify(next);
+    if (next !== master || nextSig !== masterSig) {
+      masterSig = nextSig;
+      master = next === master ? { ...next } : next;
+    }
+  }
 
   $effect(() => {
     const sym = ticker;
     const connected = connState === "CONNECTED";
     if (sym) {
+      const reqId = ++activeRequestSeq;
       const cached = ipcService.getSecurityMaster(sym);
-      master = cached;
-      currentPrice = ipcService.getTick(sym)?.price ?? 0;
+      const cachedTick = ipcService.getTick(sym);
+      applyMasterIfChanged(cached);
+      currentPrice = cachedTick?.price ?? 0;
       if (connected) {
         if (!cached) isLoading = true;
         Promise.all([
           ipcService.fetchSecurityMaster(sym).then((fresh) => {
-            if (fresh && sym === ticker) master = fresh;
+            if (reqId === activeRequestSeq && sym === ticker) {
+              const latest = ipcService.getSecurityMaster(sym) ?? fresh;
+              if (latest) applyMasterIfChanged(latest);
+            }
           }),
           ipcService.fetchTick(sym).then((freshTick) => {
-            if (freshTick && freshTick.price > 0 && sym === ticker) currentPrice = freshTick.price;
+            if (reqId === activeRequestSeq && sym === ticker) {
+              const accepted = ipcService.getTick(sym) ?? freshTick;
+              if (accepted && accepted.price > 0) {
+                currentPrice = accepted.price;
+              }
+            }
           }),
         ]).finally(() => {
-          if (sym === ticker) isLoading = false;
+          if (reqId === activeRequestSeq) isLoading = false;
         });
       } else {
         isLoading = false;
@@ -58,14 +86,18 @@
     unsubscribeIpc = ipcService.subscribe((frame) => {
       const sym = ticker.toUpperCase();
       if (frame.ticks && frame.ticks[sym]) {
-        currentPrice = frame.ticks[sym].price;
+        const tick = frame.ticks[sym];
+        if (tick.price > 0) {
+          currentPrice = tick.price;
+        }
       }
       const updated = ipcService.getSecurityMaster(sym);
-      if (updated) master = updated;
+      if (updated) applyMasterIfChanged(updated);
     });
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubscribeIpc) unsubscribeIpc();
     if (unsubscribeStatus) unsubscribeStatus();
   });

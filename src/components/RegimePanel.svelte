@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { ipcService } from "../lib/ipc";
+  import { resolveMacroKappa } from "../lib/terminalMath";
   import type { MacroRegimeData } from "../lib/types";
 
   let {
@@ -13,46 +14,145 @@
     onSwitchFunction?: (mnemonic: string) => void;
   } = $props();
 
-  let regime = $state<MacroRegimeData | null>(ipcService.getMacroRegime());
+  let regime = $state.raw<MacroRegimeData | null>(ipcService.getMacroRegime());
   let connState = $state<string>(ipcService.connectionState);
   let unsubscribeIpc: (() => void) | null = null;
   let unsubscribeStatus: (() => void) | null = null;
 
+  let isDestroyed = false;
+  let macroRegimeStreamSeq = 0;
+  let activeRegimeReqSeq = 0;
+
+  function hasRegimeHistoryChanged(
+    prevHist: MacroRegimeData["regime_history"] | undefined,
+    nextHist: MacroRegimeData["regime_history"] | undefined
+  ): boolean {
+    const prev = prevHist ?? [];
+    const next = nextHist ?? [];
+    if (prev.length !== next.length) return true;
+    for (let i = 0; i < next.length; i++) {
+      const a = prev[i];
+      const b = next[i];
+      if (
+        a.timestamp !== b.timestamp ||
+        a.state_index !== b.state_index ||
+        a.confidence !== b.confidence ||
+        a.p_low !== b.p_low ||
+        a.p_med !== b.p_med ||
+        a.p_high !== b.p_high
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function numArraysDiffer(a: number[] | undefined, b: number[] | undefined): boolean {
+    const arrA = a ?? [];
+    const arrB = b ?? [];
+    if (arrA.length !== arrB.length) return true;
+    for (let i = 0; i < arrB.length; i++) {
+      if (!Object.is(arrA[i], arrB[i])) return true;
+    }
+    return false;
+  }
+
+  function matricesDiffer(a: number[][] | undefined, b: number[][] | undefined): boolean {
+    const matA = a ?? [];
+    const matB = b ?? [];
+    if (matA.length !== matB.length) return true;
+    for (let i = 0; i < matB.length; i++) {
+      if (numArraysDiffer(matA[i], matB[i])) return true;
+    }
+    return false;
+  }
+
+  function probDisplayChanged(a: number | undefined, b: number | undefined): boolean {
+    const hasA = typeof a === "number" && Number.isFinite(a);
+    const hasB = typeof b === "number" && Number.isFinite(b);
+    if (hasA !== hasB) return true;
+    if (!hasA || !hasB) return false;
+    return (a! * 100).toFixed(1) !== (b! * 100).toFixed(1);
+  }
+
+  function computeFitMarginPct(r: MacroRegimeData | null | undefined): number | null {
+    const fp = r?.filtered_probabilities;
+    if (!fp) return null;
+    const pl = fp.low_volatility ?? null;
+    const pm = fp.medium_volatility ?? null;
+    const ph = fp.high_volatility ?? null;
+    if (pl === null || pm === null || ph === null) return null;
+    const sorted = [pl, pm, ph].sort((a, b) => b - a);
+    return Math.round((sorted[0] - sorted[1]) * 100);
+  }
+
+  function derivedActiveState(r: MacroRegimeData): number {
+    const fp = r.filtered_probabilities;
+    if (!fp) return -1;
+    const pl = fp.low_volatility ?? null;
+    const pm = fp.medium_volatility ?? null;
+    const ph = fp.high_volatility ?? null;
+    if (pl === null || pm === null || ph === null) return -1;
+    if (ph >= pl && ph >= pm) return 2;
+    if (pm >= pl && pm >= ph) return 1;
+    return 0;
+  }
+
+  function applyRegimeIfChanged(newReg: MacroRegimeData): void {
+    const curr = regime;
+    const histChanged = hasRegimeHistoryChanged(curr?.regime_history, newReg.regime_history);
+    if (
+      !curr ||
+      histChanged ||
+      newReg.available !== curr.available ||
+      newReg.current_state !== curr.current_state ||
+      newReg.state_index !== curr.state_index ||
+      derivedActiveState(newReg) !== derivedActiveState(curr) ||
+      computeFitMarginPct(newReg) !== computeFitMarginPct(curr) ||
+      (newReg.kappa ?? null) !== (curr.kappa ?? null) ||
+      resolveMacroKappa(newReg) !== resolveMacroKappa(curr) ||
+      Boolean(newReg.filtered_probabilities) !== Boolean(curr.filtered_probabilities) ||
+      matricesDiffer(curr.transition_matrix, newReg.transition_matrix) ||
+      numArraysDiffer(curr.stationary_distribution, newReg.stationary_distribution) ||
+      numArraysDiffer(curr.state_volatilities, newReg.state_volatilities) ||
+      ((newReg.filtered_probabilities?.high_volatility ?? 0) >= 0.40) !==
+        ((curr.filtered_probabilities?.high_volatility ?? 0) >= 0.40) ||
+      probDisplayChanged(curr.filtered_probabilities?.low_volatility, newReg.filtered_probabilities?.low_volatility) ||
+      probDisplayChanged(curr.filtered_probabilities?.medium_volatility, newReg.filtered_probabilities?.medium_volatility) ||
+      probDisplayChanged(curr.filtered_probabilities?.high_volatility, newReg.filtered_probabilities?.high_volatility) ||
+      Math.abs((newReg.filtered_probabilities?.low_volatility ?? 0) - (curr.filtered_probabilities?.low_volatility ?? 0)) >= 0.002 ||
+      Math.abs((newReg.filtered_probabilities?.medium_volatility ?? 0) - (curr.filtered_probabilities?.medium_volatility ?? 0)) >= 0.002 ||
+      Math.abs((newReg.filtered_probabilities?.high_volatility ?? 0) - (curr.filtered_probabilities?.high_volatility ?? 0)) >= 0.002
+    ) {
+      regime = newReg;
+    }
+  }
+
   onMount(() => {
     unsubscribeStatus = ipcService.subscribeStatus((st) => {
       connState = st;
-      if (st === "CONNECTED") {
+      if (st === "CONNECTED" && !isDestroyed) {
+        const seqAtStart = macroRegimeStreamSeq;
+        const reqSeq = ++activeRegimeReqSeq;
         ipcService.fetchMacroRegime().then((r) => {
-          if (r) regime = r;
+          if (!isDestroyed && r && reqSeq === activeRegimeReqSeq && macroRegimeStreamSeq === seqAtStart) {
+            applyRegimeIfChanged(r);
+          }
         });
       }
     });
 
     unsubscribeIpc = ipcService.subscribe((frame) => {
       if (frame.macro_regime) {
-        const newReg = frame.macro_regime;
-        const curr = regime;
-        const histChanged = (newReg.regime_history?.length ?? 0) !== (curr?.regime_history?.length ?? 0);
-        if (
-          !curr ||
-          histChanged ||
-          newReg.available !== curr.available ||
-          newReg.current_state !== curr.current_state ||
-          Math.abs((newReg.filtered_probabilities?.low_volatility ?? 0) - (curr.filtered_probabilities?.low_volatility ?? 0)) >= 0.002
-        ) {
-          regime = newReg;
-        }
+        macroRegimeStreamSeq += 1;
+        applyRegimeIfChanged(frame.macro_regime);
       }
     });
-
-    if (connState === "CONNECTED") {
-      ipcService.fetchMacroRegime().then((r) => {
-        if (r) regime = r;
-      });
-    }
   });
 
   onDestroy(() => {
+    isDestroyed = true;
+    activeRegimeReqSeq += 1;
     if (unsubscribeIpc) unsubscribeIpc();
     if (unsubscribeStatus) unsubscribeStatus();
   });
@@ -73,22 +173,13 @@
   });
 
   // Confidence margin = max_prob - second_max_prob
-  let confidence = $derived.by(() => {
-    if (pLow === null || pMed === null || pHigh === null) return null;
-    const sorted = [pLow, pMed, pHigh].sort((a, b) => b - a);
-    return Math.round((sorted[0] - sorted[1]) * 100);
-  });
+  let confidence = $derived.by(() => (hasRegime ? computeFitMarginPct(regime) : null));
 
-  const baseKappa = 0.85;
+  const baseKappa = 0.50;
 
-  // Backend dynamic Kappa haircut (kappa = kappa_0 * (1 - 0.80 * P(S_2)) * (1 - 0.20 * P(S_1)))
-  let kappa = $derived.by(() => {
-    if (!hasRegime || pMed === null || pHigh === null) return null;
-    if (typeof regime?.kappa === "number" && Number.isFinite(regime.kappa)) {
-      return +regime.kappa.toFixed(2);
-    }
-    return +(baseKappa * (1.0 - 0.80 * pHigh) * (1.0 - 0.20 * pMed)).toFixed(2);
-  });
+  // Synchronized with PRD Section 5.11 HMM multiplier: kappa = 0.50*P(S_0) + 0.35*P(S_1) + 0.25*P(S_2)
+  let hasExplicitKappa = $derived(hasRegime && typeof regime?.kappa === "number" && Number.isFinite(regime.kappa));
+  let kappa = $derived(hasRegime ? resolveMacroKappa(regime) : null);
 
   let stressPenalty = $derived(kappa !== null ? +(kappa - baseKappa).toFixed(2) : null);
 
@@ -161,7 +252,11 @@
   // Empirical annualized state volatilities returned directly by the fitted HMM
   let stateVols = $derived<[number | null, number | null, number | null]>(
     hasRegime && Array.isArray(regime?.state_volatilities) && regime!.state_volatilities!.length >= 3
-      ? [regime!.state_volatilities![0], regime!.state_volatilities![1], regime!.state_volatilities![2]]
+      ? [
+          typeof regime!.state_volatilities![0] === "number" && Number.isFinite(regime!.state_volatilities![0]) ? regime!.state_volatilities![0] : null,
+          typeof regime!.state_volatilities![1] === "number" && Number.isFinite(regime!.state_volatilities![1]) ? regime!.state_volatilities![1] : null,
+          typeof regime!.state_volatilities![2] === "number" && Number.isFinite(regime!.state_volatilities![2]) ? regime!.state_volatilities![2] : null,
+        ]
       : [null, null, null]
   );
 
@@ -250,7 +345,7 @@
         </div>
         <div class="mt-1 flex items-baseline justify-between">
           <span class="text-base font-mono font-bold text-[#00FF66]">{pLow !== null ? `${(pLow * 100).toFixed(1)}%` : "—"}</span>
-          <span class="text-2xs text-[#5E6D82]">&sigma; {stateVols[0] !== null ? `${(stateVols[0] * 100).toFixed(1)}%` : "—"}</span>
+          <span class="text-2xs text-[#5E6D82]">&sigma; {stateVols[0] !== null ? `${stateVols[0].toFixed(1)}%` : "—"}</span>
         </div>
         <div class="w-full bg-[#121824] h-1.5 rounded mt-1.5 overflow-hidden">
           <div style="width: {(pLow ?? 0) * 100}%" class="h-full bg-[#00FF66]"></div>
@@ -267,7 +362,7 @@
         </div>
         <div class="mt-1 flex items-baseline justify-between">
           <span class="text-base font-mono font-bold text-[#FFB000]">{pMed !== null ? `${(pMed * 100).toFixed(1)}%` : "—"}</span>
-          <span class="text-2xs text-[#5E6D82]">&sigma; {stateVols[1] !== null ? `${(stateVols[1] * 100).toFixed(1)}%` : "—"}</span>
+          <span class="text-2xs text-[#5E6D82]">&sigma; {stateVols[1] !== null ? `${stateVols[1].toFixed(1)}%` : "—"}</span>
         </div>
         <div class="w-full bg-[#121824] h-1.5 rounded mt-1.5 overflow-hidden">
           <div style="width: {(pMed ?? 0) * 100}%" class="h-full bg-[#FFB000]"></div>
@@ -284,7 +379,7 @@
         </div>
         <div class="mt-1 flex items-baseline justify-between">
           <span class="text-base font-mono font-bold text-[#FF3344]">{pHigh !== null ? `${(pHigh * 100).toFixed(1)}%` : "—"}</span>
-          <span class="text-2xs text-[#5E6D82]">&sigma; {stateVols[2] !== null ? `${(stateVols[2] * 100).toFixed(1)}%` : "—"}</span>
+          <span class="text-2xs text-[#5E6D82]">&sigma; {stateVols[2] !== null ? `${stateVols[2].toFixed(1)}%` : "—"}</span>
         </div>
         <div class="w-full bg-[#121824] h-1.5 rounded mt-1.5 overflow-hidden">
           <div style="width: {(pHigh ?? 0) * 100}%" class="h-full bg-[#FF3344]"></div>
@@ -390,10 +485,14 @@
 
           <!-- Formula Breakdown -->
           <div class="mt-2 p-1.5 bg-[#090D16] border border-[#172033] rounded text-3xs font-mono text-[#8B98A5] flex flex-col gap-1">
-            <div class="text-[#00D2FF] font-semibold">&kappa; = &kappa;_0 &times; (1 - 0.80&middot;P(S_2)) &times; (1 - 0.20&middot;P(S_1))</div>
+            {#if hasExplicitKappa}
+              <div class="text-[#00D2FF] font-semibold">Backend-Provided Multiplier &kappa; (Fallback Formula: 0.50&middot;P(S_0) + 0.35&middot;P(S_1) + 0.25&middot;P(S_2))</div>
+            {:else}
+              <div class="text-[#00D2FF] font-semibold">&kappa; = 0.50&middot;P(S_0) + 0.35&middot;P(S_1) + 0.25&middot;P(S_2)</div>
+            {/if}
             <div class="flex justify-between text-[#5E6D82]">
               <span>Base &kappa;_0: <strong class="text-[#E6EDF5]">{baseKappa.toFixed(2)}x</strong></span>
-              <span>Stress Penalty: <strong class="text-[#FFB000]">{stressPenalty !== null ? `${stressPenalty}x` : "—"}</strong></span>
+              <span>Stress Haircut: <strong class="text-[#FFB000]">{stressPenalty !== null ? `${stressPenalty}x` : "—"}</strong></span>
               <span>Effective &kappa;: <strong class="text-[#00D2FF] font-bold">{kappa !== null ? `${kappa.toFixed(2)}x` : "—"}</strong></span>
             </div>
           </div>
@@ -403,15 +502,15 @@
             <div class="text-3xs text-[#5E6D82] font-semibold mb-0.5">ASYMPTOTIC LIMITS (WHEN P(S_i) &rarr; 1.0):</div>
             <div class="flex items-center justify-between text-[#5E6D82]">
               <span class="text-[#00FF66]">S_0 CALM (Bull):</span>
-              <span class="text-[#E6EDF5]">1.00x Base (0.85x Full Kelly)</span>
+              <span class="text-[#E6EDF5]">0.50x (Half-Kelly Ceiling)</span>
             </div>
             <div class="flex items-center justify-between text-[#5E6D82]">
-              <span class="text-[#FFB000]">S_1 CHOP (Mean-Rev):</span>
-              <span class="text-[#E6EDF5]">0.80x Base (0.68x Haircut)</span>
+              <span class="text-[#FFB000]">S_1 CHOP (Normal):</span>
+              <span class="text-[#E6EDF5]">0.35x (Moderate Haircut)</span>
             </div>
             <div class="flex items-center justify-between text-[#5E6D82]">
               <span class="text-[#FF3344]">S_2 CRISIS (Crash Vol):</span>
-              <span class="text-[#E6EDF5]">0.20x Base (0.17x Defensive)</span>
+              <span class="text-[#E6EDF5]">0.25x (Quarter-Kelly Floor)</span>
             </div>
           </div>
 

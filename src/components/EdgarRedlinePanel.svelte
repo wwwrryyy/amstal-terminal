@@ -19,10 +19,11 @@
     onSwitchFunction?: (mnemonic: string) => void;
   } = $props();
 
-  let edgarData = $state<EdgarFilingRedlineData | null>(ipcService.getEdgarFilings("NVDA"));
+  let edgarData = $state.raw<EdgarFilingRedlineData | null>(ipcService.getEdgarFilings("NVDA"));
   let activeTab = $state<"RISK" | "MDA" | "FORM4">("RISK");
   let connState = $state<string>(ipcService.connectionState);
   let isLoading = $state<boolean>(false);
+  let activeRequestSeq = 0;
   let unsubscribeStatus: (() => void) | null = null;
   let unsubscribeIpc: (() => void) | null = null;
 
@@ -30,6 +31,7 @@
     const sym = ticker;
     const connected = connState === "CONNECTED";
     if (sym) {
+      const reqId = ++activeRequestSeq;
       const cached = ipcService.getEdgarFilings(sym);
       edgarData = cached;
       if (connected) {
@@ -37,10 +39,10 @@
         ipcService
           .fetchEdgarFilings(sym)
           .then((fresh) => {
-            if (fresh && sym === ticker) edgarData = fresh;
+            if (reqId === activeRequestSeq && fresh && sym === ticker) edgarData = fresh;
           })
           .finally(() => {
-            if (sym === ticker) isLoading = false;
+            if (reqId === activeRequestSeq) isLoading = false;
           });
       } else {
         isLoading = false;
@@ -54,11 +56,12 @@
     });
     unsubscribeIpc = ipcService.subscribe(() => {
       const updated = ipcService.getEdgarFilings(ticker);
-      if (updated) edgarData = updated;
+      if (updated && updated !== edgarData) edgarData = updated;
     });
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubscribeStatus) unsubscribeStatus();
     if (unsubscribeIpc) unsubscribeIpc();
   });
@@ -288,10 +291,24 @@
                             ? 'bg-[#FF3344]/20 text-[#FF3344]'
                             : 'bg-[#5E6D82]/20 text-[#8B98A5]'}"
                       >
-                        {tx.transaction_code === "P" ? "BUY (P)" : tx.transaction_code === "S" ? "SELL (S)" : tx.transaction_code || "TX"}
+                        {tx.transaction_code === "P"
+                          ? "BUY (P)"
+                          : tx.transaction_code === "S"
+                            ? "SELL (S)"
+                            : tx.transaction_code === "A"
+                              ? "GRANT (A)"
+                              : tx.transaction_code === "G"
+                                ? "GIFT (G)"
+                                : tx.transaction_code === "M"
+                                  ? "EXEC (M)"
+                                  : tx.transaction_code === "F"
+                                    ? "TAX (F)"
+                                    : tx.transaction_code || "TX"}
                       </span>
                     </td>
-                    <td class="p-2 text-right text-[#E6EDF5]">{tx.shares.toLocaleString()}</td>
+                    <td class="p-2 text-right text-[#E6EDF5]">
+                      {typeof tx.shares === "number" && Number.isFinite(tx.shares) ? tx.shares.toLocaleString() : "—"}
+                    </td>
                     <td class="p-2 text-right text-[#E6EDF5]">
                       {tx.price > 0 ? `$${tx.price.toFixed(2)}` : "—"}
                     </td>

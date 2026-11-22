@@ -496,16 +496,9 @@ mod tests {
             let escaped = sample.to_string_lossy().replace('\'', "''");
             let sql = format!("SELECT count(*) AS cnt FROM read_parquet('{}')", escaped);
             assert!(validate_read_only_sql(&sql).is_ok());
-            match query_parquet(sql) {
-                Ok(res) => {
-                    assert_eq!(res.row_count, 1);
-                    assert!(res.rows[0]["cnt"].as_i64().unwrap_or(0) > 100);
-                }
-                Err(e) => {
-                    // Bundled duckdb without `parquet` extension feature cannot autoload extension without ~/.duckdb
-                    assert!(e.contains("parquet extension"), "Unexpected query_parquet failure: {}", e);
-                }
-            }
+            let res = query_parquet(sql).expect("DuckDB bundled parquet extension must read lakehouse parquet");
+            assert_eq!(res.row_count, 1);
+            assert!(res.rows[0]["cnt"].as_i64().unwrap_or(0) > 100);
         }
     }
 }

@@ -19,9 +19,10 @@
     onSwitchFunction?: (mnemonic: string) => void;
   } = $props();
 
-  let newsItems = $state<NewsItemData[]>(ipcService.getNewsFeed("NVDA"));
+  let newsItems = $state.raw<NewsItemData[]>(ipcService.getNewsFeed("NVDA"));
   let connState = $state<string>(ipcService.connectionState);
   let isLoading = $state<boolean>(false);
+  let activeRequestSeq = 0;
   let unsubscribeStatus: (() => void) | null = null;
   let unsubscribeIpc: (() => void) | null = null;
 
@@ -29,6 +30,7 @@
     const sym = ticker;
     const connected = connState === "CONNECTED";
     if (sym) {
+      const reqId = ++activeRequestSeq;
       const cached = ipcService.getNewsFeed(sym);
       newsItems = cached;
       if (connected) {
@@ -36,10 +38,10 @@
         ipcService
           .fetchNewsFeed(sym)
           .then((fresh) => {
-            if (Array.isArray(fresh) && sym === ticker) newsItems = fresh;
+            if (reqId === activeRequestSeq && Array.isArray(fresh) && sym === ticker) newsItems = fresh;
           })
           .finally(() => {
-            if (sym === ticker) isLoading = false;
+            if (reqId === activeRequestSeq) isLoading = false;
           });
       } else {
         isLoading = false;
@@ -58,6 +60,7 @@
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubscribeStatus) unsubscribeStatus();
     if (unsubscribeIpc) unsubscribeIpc();
   });

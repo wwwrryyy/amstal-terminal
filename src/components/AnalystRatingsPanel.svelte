@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { ipcService } from "../lib/ipc";
+  import { computeTargetTrackGeometry } from "../lib/terminalMath";
   import type { AnalystRatingsData, ColorChannel } from "../lib/types";
 
   let {
@@ -19,9 +20,10 @@
     onSwitchFunction?: (mnemonic: string) => void;
   } = $props();
 
-  let anr = $state<AnalystRatingsData | null>(ipcService.getAnalystRatings("NVDA"));
+  let anr = $state.raw<AnalystRatingsData | null>(ipcService.getAnalystRatings("NVDA"));
   let connState = $state<string>(ipcService.connectionState);
   let isLoading = $state<boolean>(false);
+  let activeRequestSeq = 0;
   let unsubscribeStatus: (() => void) | null = null;
   let unsubscribeIpc: (() => void) | null = null;
 
@@ -29,6 +31,7 @@
     const sym = ticker;
     const connected = connState === "CONNECTED";
     if (sym) {
+      const reqId = ++activeRequestSeq;
       const cached = ipcService.getAnalystRatings(sym);
       anr = cached;
       if (connected) {
@@ -36,10 +39,10 @@
         ipcService
           .fetchAnalystRatings(sym)
           .then((fresh) => {
-            if (fresh && sym === ticker) anr = fresh;
+            if (reqId === activeRequestSeq && fresh && sym === ticker) anr = fresh;
           })
           .finally(() => {
-            if (sym === ticker) isLoading = false;
+            if (reqId === activeRequestSeq) isLoading = false;
           });
       } else {
         isLoading = false;
@@ -53,11 +56,12 @@
     });
     unsubscribeIpc = ipcService.subscribe(() => {
       const updated = ipcService.getAnalystRatings(ticker);
-      if (updated) anr = updated;
+      if (updated && updated !== anr) anr = updated;
     });
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubscribeStatus) unsubscribeStatus();
     if (unsubscribeIpc) unsubscribeIpc();
   });
@@ -123,19 +127,23 @@
     ) {
       return null;
     }
-    const vals = [anr.target_low, anr.target_high, anr.current_price, anr.target_mean];
-    if (anr.target_median !== null) vals.push(anr.target_median);
-    const visMin = Math.min(...vals);
-    const visMax = Math.max(...vals);
-    const span = Math.max(0.01, visMax - visMin);
-    const pct = (v: number) => Math.min(97, Math.max(3, ((v - visMin) / span) * 100));
-    const currentPosPct = pct(anr.current_price);
-    const meanPosPct = pct(anr.target_mean);
-    const medianPosPct = anr.target_median !== null ? pct(anr.target_median) : null;
-    const fillLeft = Math.min(currentPosPct, meanPosPct);
-    const fillWidth = Math.abs(meanPosPct - currentPosPct);
-    const isUpside = anr.target_mean >= anr.current_price;
-    return { currentPosPct, meanPosPct, medianPosPct, fillLeft, fillWidth, isUpside };
+    const g = computeTargetTrackGeometry({
+      low: anr.target_low,
+      high: anr.target_high,
+      current: anr.current_price,
+      mean: anr.target_mean,
+      median: anr.target_median,
+      clampMin: 3,
+      clampMax: 97,
+    });
+    return {
+      currentPosPct: g.curPct,
+      meanPosPct: g.meanPct,
+      medianPosPct: g.medPct,
+      fillLeft: g.barLeft,
+      fillWidth: g.barWidth,
+      isUpside: !g.isDownside,
+    };
   });
 
   // Breakdown percentages

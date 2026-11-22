@@ -21,10 +21,11 @@
     onSwitchFunction?: (mnemonic: string) => void;
   } = $props();
 
-  let graph = $state<PeerGraphData | null>(ipcService.getPeerGraph("NVDA"));
+  let graph = $state.raw<PeerGraphData | null>(ipcService.getPeerGraph("NVDA"));
   let selectedNodeId = $state<string | null>(null);
   let connState = $state<string>(ipcService.connectionState);
   let isLoading = $state<boolean>(false);
+  let activeRequestSeq = 0;
   let unsubscribeStatus: (() => void) | null = null;
   let unsubscribeIpc: (() => void) | null = null;
 
@@ -32,6 +33,7 @@
     const sym = ticker;
     const connected = connState === "CONNECTED";
     if (sym) {
+      const reqId = ++activeRequestSeq;
       const cached = ipcService.getPeerGraph(sym);
       graph = cached;
       selectedNodeId = null;
@@ -40,10 +42,10 @@
         ipcService
           .fetchPeerGraph(sym)
           .then((fresh) => {
-            if (fresh && sym === ticker) graph = fresh;
+            if (reqId === activeRequestSeq && fresh && sym === ticker) graph = fresh;
           })
           .finally(() => {
-            if (sym === ticker) isLoading = false;
+            if (reqId === activeRequestSeq) isLoading = false;
           });
       } else {
         isLoading = false;
@@ -57,11 +59,12 @@
     });
     unsubscribeIpc = ipcService.subscribe(() => {
       const updated = ipcService.getPeerGraph(ticker);
-      if (updated) graph = updated;
+      if (updated && updated !== graph) graph = updated;
     });
   });
 
   onDestroy(() => {
+    activeRequestSeq += 1;
     if (unsubscribeStatus) unsubscribeStatus();
     if (unsubscribeIpc) unsubscribeIpc();
   });
