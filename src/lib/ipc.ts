@@ -51,6 +51,7 @@ export class IpcClientService {
   private pingTimer: any = null;
   private isDestroyed: boolean = false;
   private reqIdCounter: number = 1;
+  private pendingRpcs: Map<number, (resp: JsonRpcResponse<any>) => void> = new Map();
 
   // Active state
   public connectionState: ConnectionState = "CONNECTING";
@@ -174,6 +175,7 @@ export class IpcClientService {
 
       this.ws.onclose = () => {
         this.sessionResetOnOpen = false;
+        this.rejectPendingRpcs("WebSocket disconnected");
         if (this.pingTimer) {
           clearInterval(this.pingTimer);
           this.pingTimer = null;
@@ -354,8 +356,46 @@ export class IpcClientService {
     }
   }
 
+  private rejectPendingRpcs(reason: string): void {
+    for (const [id, finish] of Array.from(this.pendingRpcs.entries())) {
+      finish({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: reason,
+        },
+        id,
+      });
+    }
+    this.pendingRpcs.clear();
+  }
+
+  private invalidateCandleFetchTtl(sym: string, intervals: string[]): void {
+    const upper = sym.toUpperCase();
+    const normIntervals = new Set(intervals.map((iv) => String(iv).toLowerCase()));
+    for (const key of Array.from(this.fetchTimestamps.keys())) {
+      for (const iv of normIntervals) {
+        if (key.startsWith(`candles:${upper}:${iv}:`)) {
+          this.fetchTimestamps.delete(key);
+        }
+      }
+      if (normIntervals.has("1d") && key.startsWith(`hp:${upper}:`)) {
+        this.fetchTimestamps.delete(key);
+      }
+    }
+  }
+
   private handleInboundMessage(payload: any): void {
     this.lastMessageTimestamp = Date.now();
+
+    if (payload && typeof payload.id === "number") {
+      const resolveRpc = this.pendingRpcs.get(payload.id);
+      if (resolveRpc) {
+        this.pendingRpcs.delete(payload.id);
+        resolveRpc(payload);
+        return;
+      }
+    }
 
     // Heartbeat / RPC RTT ping latency update
     if (payload?.result?.status === "PONG" && typeof payload?.result?.client_timestamp === "number") {
@@ -402,6 +442,17 @@ export class IpcClientService {
       if (payload.macro_regime) {
         this.macroRegimeStreamGen += 1;
         this.macroRegime = payload.macro_regime as MacroRegimeData;
+      }
+      if (payload.candle_refreshes && typeof payload.candle_refreshes === "object") {
+        const normalizedRefreshes: Record<string, string[]> = {};
+        for (const [sym, rawIvs] of Object.entries(payload.candle_refreshes)) {
+          if (!Array.isArray(rawIvs) || rawIvs.length === 0) continue;
+          const upperSym = sym.toUpperCase();
+          const ivList = rawIvs.map((v) => String(v).toLowerCase());
+          normalizedRefreshes[upperSym] = ivList;
+          this.invalidateCandleFetchTtl(upperSym, ivList);
+        }
+        payload.candle_refreshes = normalizedRefreshes;
       }
 
       this.emitFrame(payload as ConflatedStreamFrame);
@@ -461,29 +512,8 @@ export class IpcClientService {
           if (settled) return;
           settled = true;
           clearTimeout(timeout);
-          this.ws?.removeEventListener("message", tempHandler);
-          this.ws?.removeEventListener("close", closeHandler);
+          this.pendingRpcs.delete(id);
           resolve(resp);
-        };
-
-        const tempHandler = (e: MessageEvent) => {
-          try {
-            const data = JSON.parse(e.data);
-            if (data.id === id) {
-              finish(data);
-            }
-          } catch {}
-        };
-
-        const closeHandler = () => {
-          finish({
-            jsonrpc: "2.0",
-            error: {
-              code: -32000,
-              message: `WebSocket disconnected during ${method}`,
-            },
-            id,
-          });
         };
 
         const timeout = setTimeout(() => {
@@ -497,16 +527,26 @@ export class IpcClientService {
           });
         }, 8000);
 
-        this.ws?.addEventListener("message", tempHandler);
-        this.ws?.addEventListener("close", closeHandler);
-        this.ws?.send(
-          JSON.stringify({
+        this.pendingRpcs.set(id, finish as (resp: JsonRpcResponse<any>) => void);
+        try {
+          this.ws?.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              method,
+              params,
+              id,
+            })
+          );
+        } catch (err) {
+          finish({
             jsonrpc: "2.0",
-            method,
-            params,
+            error: {
+              code: -32000,
+              message: `WebSocket send failed during ${method}: ${err instanceof Error ? err.message : String(err)}`,
+            },
             id,
-          })
-        );
+          });
+        }
       });
     }
 
@@ -1082,7 +1122,11 @@ export class IpcClientService {
           this.committedWriteGen.set(hpWriteKey, hpGen);
           this.historicalPrices.set(t, rows as HistoricalPriceRow[]);
         }
-        this.emitFrame({ type: "CONFLATED_STREAM_FRAME", timestamp_ms: Date.now() });
+        this.emitFrame({
+          type: "CONFLATED_STREAM_FRAME",
+          timestamp_ms: Date.now(),
+          candles_updated: { ticker: t, interval: iv },
+        });
         if (isPartialRefresh) {
           const retainedSnap = this.selectCountCandleSnapshot(t, iv, count);
           if (retainedSnap && retainedSnap.bars.length >= count) {
@@ -1484,6 +1528,7 @@ export class IpcClientService {
 
   public destroy(): void {
     this.isDestroyed = true;
+    this.rejectPendingRpcs("Client destroyed");
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;

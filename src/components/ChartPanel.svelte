@@ -61,15 +61,22 @@
   let showBarriers = $state(true);
   let showVolume = $state(true);
 
-  // Crosshair hover state
-  let hoverData = $state<{
-    time: string;
-    open: number;
-    high: number;
-    low: number;
-    close: number;
-    volume?: number;
-  } | null>(null);
+  // Crosshair hover DOM refs & cached state (bypasses Svelte reactive scheduling during pointer sweeps)
+  let hoverBarEl: HTMLDivElement | null = null;
+  let hoverIdleEl: HTMLDivElement | null = null;
+  let hoverDateEl: HTMLElement | null = null;
+  let hoverOpenEl: HTMLElement | null = null;
+  let hoverHighEl: HTMLElement | null = null;
+  let hoverLowEl: HTMLElement | null = null;
+  let hoverCloseEl: HTMLElement | null = null;
+  let hoverVolEl: HTMLElement | null = null;
+  let isHoverVisible = false;
+  let lastHoverDate = "—";
+  let lastHoverOpen = "$0.00";
+  let lastHoverHigh = "$0.00";
+  let lastHoverLow = "$0.00";
+  let lastHoverClose = "$0.00";
+  let lastHoverVol = "—";
 
   // Active signal & tick
   let currentSignal = $state.raw<QARESignalFrame | null>(ipcService.getSignal("NVDA"));
@@ -89,10 +96,223 @@
   let unsubscribeIpc: (() => void) | null = null;
   let unsubscribeStatus: (() => void) | null = null;
   let bars = $state.raw<OHLCVBar[]>([]);
+  let barByTime = new Map<string | number, OHLCVBar>();
+  let hoverRafId: number | null = null;
+  let resizeRafId: number | null = null;
+  let pendingResizeDims: { width: number; height: number } | null = null;
+  const pendingHoverSample = {
+    active: false,
+    time: "" as Time,
+    open: 0,
+    high: 0,
+    low: 0,
+    close: 0,
+    volNum: undefined as number | undefined,
+  };
+  let cachedHoverTimeKey: Time | undefined = undefined;
+  let cachedHoverTimeStr: string = "";
+
+  interface QueuedHoverMove {
+    target: EventTarget | null;
+    clientX: number;
+    clientY: number;
+    screenX: number;
+    screenY: number;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    metaKey: boolean;
+  }
+
+  let moveReplayRafId: number | null = null;
+  let hoverMoveLocked = false;
+  let pendingQueuedMove: QueuedHoverMove | null = null;
+  let replayedMoveEvent: MouseEvent | null = null;
+  let moveCaptureContainer: HTMLDivElement | null = null;
+
+  function clearMoveThrottleState() {
+    if (moveReplayRafId !== null) {
+      cancelAnimationFrame(moveReplayRafId);
+      moveReplayRafId = null;
+    }
+    hoverMoveLocked = false;
+    pendingQueuedMove = null;
+    replayedMoveEvent = null;
+  }
+
+  function flushQueuedMouseMove() {
+    moveReplayRafId = null;
+    hoverMoveLocked = false;
+    const queued = pendingQueuedMove;
+    if (!queued || !chartContainer) return;
+    pendingQueuedMove = null;
+    hoverMoveLocked = true;
+    moveReplayRafId = requestAnimationFrame(flushQueuedMouseMove);
+    const targetEl =
+      queued.target instanceof Element && queued.target.isConnected
+        ? queued.target
+        : (chartContainer.querySelector("canvas") ?? chartContainer);
+    const synth = new MouseEvent("mousemove", {
+      bubbles: true,
+      cancelable: false,
+      view: window,
+      clientX: queued.clientX,
+      clientY: queued.clientY,
+      screenX: queued.screenX,
+      screenY: queued.screenY,
+      ctrlKey: queued.ctrlKey,
+      altKey: queued.altKey,
+      shiftKey: queued.shiftKey,
+      metaKey: queued.metaKey,
+      button: 0,
+      buttons: 0,
+    });
+    replayedMoveEvent = synth;
+    try {
+      targetEl.dispatchEvent(synth);
+    } finally {
+      if (replayedMoveEvent === synth) {
+        replayedMoveEvent = null;
+      }
+    }
+  }
+
+  function handleContainerMouseMoveCapture(e: MouseEvent) {
+    if (e === replayedMoveEvent) {
+      replayedMoveEvent = null;
+      return;
+    }
+    if (e.buttons !== 0) {
+      clearMoveThrottleState();
+      return;
+    }
+    // Cap raw 120-240Hz pointer move delivery to 1 event per frame (leading-edge immediate, trailing coalesced)
+    if (!hoverMoveLocked) {
+      hoverMoveLocked = true;
+      moveReplayRafId = requestAnimationFrame(flushQueuedMouseMove);
+      return;
+    }
+    e.stopImmediatePropagation();
+    pendingQueuedMove = {
+      target: e.target,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      screenX: e.screenX,
+      screenY: e.screenY,
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      metaKey: e.metaKey,
+    };
+  }
+
+  function handleContainerPointerResetCapture() {
+    clearMoveThrottleState();
+  }
+
+  function detachMoveCaptureListeners() {
+    if (moveCaptureContainer) {
+      moveCaptureContainer.removeEventListener("mousemove", handleContainerMouseMoveCapture, true);
+      moveCaptureContainer.removeEventListener("mouseleave", handleContainerPointerResetCapture, true);
+      moveCaptureContainer.removeEventListener("mousedown", handleContainerPointerResetCapture, true);
+      moveCaptureContainer = null;
+    }
+    clearMoveThrottleState();
+  }
+
+  function formatHoverTime(rawTime: Time): string {
+    if (rawTime === cachedHoverTimeKey) return cachedHoverTimeStr;
+    cachedHoverTimeKey = rawTime;
+    cachedHoverTimeStr =
+      typeof rawTime === "number"
+        ? new Date(rawTime * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC"
+        : String(rawTime);
+    return cachedHoverTimeStr;
+  }
+
+  function setHoverVisible(visible: boolean) {
+    if (visible === isHoverVisible) return;
+    isHoverVisible = visible;
+    if (hoverBarEl) {
+      hoverBarEl.classList.toggle("opacity-100", visible);
+      hoverBarEl.classList.toggle("opacity-0", !visible);
+      hoverBarEl.classList.toggle("pointer-events-none", !visible);
+    }
+    if (hoverIdleEl) {
+      hoverIdleEl.classList.toggle("opacity-100", !visible);
+      hoverIdleEl.classList.toggle("opacity-0", visible);
+      hoverIdleEl.classList.toggle("pointer-events-none", visible);
+    }
+  }
+
+  function flushHoverUpdate() {
+    hoverRafId = null;
+    if (!pendingHoverSample.active) {
+      setHoverVisible(false);
+      return;
+    }
+    const barMatch =
+      typeof pendingHoverSample.time === "string" || typeof pendingHoverSample.time === "number"
+        ? barByTime.get(pendingHoverSample.time)
+        : undefined;
+    const volVal = pendingHoverSample.volNum !== undefined ? pendingHoverSample.volNum : barMatch?.volume;
+    const timeStr = formatHoverTime(pendingHoverSample.time);
+    const openStr = `$${pendingHoverSample.open.toFixed(2)}`;
+    const highStr = `$${pendingHoverSample.high.toFixed(2)}`;
+    const lowStr = `$${pendingHoverSample.low.toFixed(2)}`;
+    const closeStr = `$${pendingHoverSample.close.toFixed(2)}`;
+    const volStr = formatHoverVolume(volVal);
+
+    if (hoverDateEl && timeStr !== lastHoverDate) {
+      hoverDateEl.textContent = timeStr;
+      lastHoverDate = timeStr;
+    }
+    if (hoverOpenEl && openStr !== lastHoverOpen) {
+      hoverOpenEl.textContent = openStr;
+      lastHoverOpen = openStr;
+    }
+    if (hoverHighEl && highStr !== lastHoverHigh) {
+      hoverHighEl.textContent = highStr;
+      lastHoverHigh = highStr;
+    }
+    if (hoverLowEl && lowStr !== lastHoverLow) {
+      hoverLowEl.textContent = lowStr;
+      lastHoverLow = lowStr;
+    }
+    if (hoverCloseEl && closeStr !== lastHoverClose) {
+      hoverCloseEl.textContent = closeStr;
+      lastHoverClose = closeStr;
+    }
+    if (hoverVolEl && volStr !== lastHoverVol) {
+      hoverVolEl.textContent = volStr;
+      lastHoverVol = volStr;
+    }
+    setHoverVisible(true);
+  }
+
+  function cancelPendingAnimationFrames() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (hoverRafId !== null) {
+      cancelAnimationFrame(hoverRafId);
+      hoverRafId = null;
+    }
+    if (resizeRafId !== null) {
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = null;
+    }
+    pendingCandleUpdate = null;
+    pendingHoverSample.active = false;
+    pendingResizeDims = null;
+  }
 
   function initChart() {
     if (!chartContainer) return;
 
+    detachMoveCaptureListeners();
+    cancelPendingAnimationFrames();
     if (chart) {
       chart.remove();
       chart = null;
@@ -120,15 +340,15 @@
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: {
-          color: "#00D2FF",
+          color: "rgba(0, 210, 255, 0.55)",
           width: 1,
-          style: LineStyle.Dashed,
+          style: LineStyle.Solid,
           labelBackgroundColor: "#121824",
         },
         horzLine: {
-          color: "#00D2FF",
+          color: "rgba(0, 210, 255, 0.55)",
           width: 1,
-          style: LineStyle.Dashed,
+          style: LineStyle.Solid,
           labelBackgroundColor: "#121824",
         },
       },
@@ -194,41 +414,37 @@
 
     loadData();
 
-    // Crosshair hover listener with change guard to avoid unnecessary DOM diffing
+    // Attach frame-gated capture listener so raw 120-240Hz mousemove bursts don't thrash style/layout inside lightweight-charts
+    moveCaptureContainer = chartContainer;
+    chartContainer.addEventListener("mousemove", handleContainerMouseMoveCapture, true);
+    chartContainer.addEventListener("mouseleave", handleContainerPointerResetCapture, true);
+    chartContainer.addEventListener("mousedown", handleContainerPointerResetCapture, true);
+
+    // Crosshair hover listener coalesced to 1 DOM update per animation frame without allocating state objects
     chart.subscribeCrosshairMove((param) => {
       if (!param || !param.time || !param.seriesData || !candleSeries) {
-        if (hoverData !== null) hoverData = null;
-        return;
-      }
-      const candle = param.seriesData.get(candleSeries) as any;
-      if (candle) {
-        const volEntry = volumeSeries ? (param.seriesData.get(volumeSeries) as any) : undefined;
-        const barMatch = bars.find((b) => b.time === param.time);
-        const volVal = typeof volEntry?.value === "number" ? volEntry.value : barMatch?.volume;
-        const timeStr =
-          typeof param.time === "number"
-            ? new Date(param.time * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC"
-            : String(param.time);
-        if (
-          !hoverData ||
-          hoverData.time !== timeStr ||
-          hoverData.close !== candle.close ||
-          hoverData.open !== candle.open ||
-          hoverData.volume !== volVal
-        ) {
-          hoverData = {
-            time: timeStr,
-            open: candle.open,
-            high: candle.high,
-            low: candle.low,
-            close: candle.close,
-            volume: volVal,
-          };
+        pendingHoverSample.active = false;
+      } else {
+        const candle = param.seriesData.get(candleSeries) as any;
+        if (!candle) {
+          pendingHoverSample.active = false;
+        } else {
+          const volEntry = volumeSeries ? (param.seriesData.get(volumeSeries) as any) : undefined;
+          pendingHoverSample.active = true;
+          pendingHoverSample.time = param.time;
+          pendingHoverSample.open = candle.open;
+          pendingHoverSample.high = candle.high;
+          pendingHoverSample.low = candle.low;
+          pendingHoverSample.close = candle.close;
+          pendingHoverSample.volNum = typeof volEntry?.value === "number" ? volEntry.value : undefined;
         }
+      }
+      if (hoverRafId === null) {
+        hoverRafId = requestAnimationFrame(flushHoverUpdate);
       }
     });
 
-    // Resize observer with dimension change guard
+    // Resize observer coalesced via requestAnimationFrame with dimension guard
     let lastWidth = 0;
     let lastHeight = 0;
     resizeObserver = new ResizeObserver((entries) => {
@@ -237,7 +453,16 @@
       if (width > 0 && height > 0 && (Math.abs(width - lastWidth) > 1 || Math.abs(height - lastHeight) > 1)) {
         lastWidth = width;
         lastHeight = height;
-        chart.applyOptions({ width, height });
+        pendingResizeDims = { width, height };
+        if (resizeRafId === null) {
+          resizeRafId = requestAnimationFrame(() => {
+            resizeRafId = null;
+            if (chart && pendingResizeDims) {
+              chart.applyOptions(pendingResizeDims);
+              pendingResizeDims = null;
+            }
+          });
+        }
       }
     });
     resizeObserver.observe(chartContainer);
@@ -311,8 +536,11 @@
     );
     pruneLiveBarObservations(liveBarObs, activeSnapshotMs);
     bars = mergedBars;
+    barByTime = new Map(mergedBars.map((b) => [b.time, b]));
 
     if (bars.length === 0) {
+      pendingHoverSample.active = false;
+      setHoverVisible(false);
       candleSeries.setData([]);
       volumeSeries.setData([]);
       clearBarriers();
@@ -594,18 +822,21 @@
 
     unsubscribeIpc = ipcService.subscribe((frame) => {
       const sym = ticker.toUpperCase();
+      const tf = timeframe;
+      const tfLower = tf.toLowerCase();
       if (frame.ticks && frame.ticks[sym]) {
         const newTick = frame.ticks[sym];
         currentTick = newTick;
         if (candleSeries && bars.length > 0 && newTick.price > 0) {
           const prevLen = bars.length;
           const prevLast = bars[bars.length - 1];
-          const nextBars = mergeLiveTickIntoBars(bars, newTick, timeframe, {
+          const nextBars = mergeLiveTickIntoBars(bars, newTick, tf, {
             snapshotTimestampMs: activeSnapshotMs > 0 ? activeSnapshotMs : undefined,
           });
           if (nextBars !== bars) {
             bars = nextBars;
             const updatedLast = bars[bars.length - 1];
+            barByTime.set(updatedLast.time, updatedLast);
             const appended = bars.length > prevLen || updatedLast.time !== prevLast.time;
             const changed =
               appended ||
@@ -636,13 +867,30 @@
             }
           }
         }
-      } else {
-        // Re-check cached live bars atomically without discarding live intrabar extrema on fetchedAt-only refreshes
-        const snap = ipcService.getCachedHistoricalCandlesSnapshot(sym, timeframe, 90);
+      } else if (
+        bars.length === 0 ||
+        (frame.candles_updated?.ticker === sym && frame.candles_updated?.interval === tfLower)
+      ) {
+        // Re-check cached live bars without scanning snapshot maps on unrelated panel frames
+        const snap = ipcService.getCachedHistoricalCandlesSnapshot(sym, tf, 90);
         if (snap && snap.bars.length > 0) {
           isLoading = false;
           applySnapIfNewerOrChanged(snap.bars, snap.fetchedAt, snap.snapshotMs);
         }
+      }
+      if (frame.candle_refreshes && frame.candle_refreshes[sym]?.includes(tfLower)) {
+        const seqAtStart = activeLoadSeq;
+        ipcService.fetchHistoricalCandles(sym, tf, 90, true).then((liveBars) => {
+          if (activeLoadSeq === seqAtStart && ticker.toUpperCase() === sym && timeframe === tf) {
+            const snap = ipcService.getCachedHistoricalCandlesSnapshot(sym, tf, 90);
+            if (snap && snap.bars.length > 0) {
+              applySnapIfNewerOrChanged(snap.bars, snap.fetchedAt, snap.snapshotMs);
+            } else if (liveBars && liveBars.length > 0) {
+              const meta = ipcService.getCandleSnapshotMetadata(liveBars);
+              applySnapIfNewerOrChanged(liveBars, meta.fetchedAt, meta.snapshotMs);
+            }
+          }
+        });
       }
       if (frame.signals && frame.signals[sym]) {
         currentSignal = frame.signals[sym];
@@ -657,11 +905,8 @@
 
   onDestroy(() => {
     activeLoadSeq += 1;
-    if (rafId !== null) {
-      cancelAnimationFrame(rafId);
-      rafId = null;
-    }
-    pendingCandleUpdate = null;
+    detachMoveCaptureListeners();
+    cancelPendingAnimationFrames();
     if (unsubscribeIpc) unsubscribeIpc();
     if (unsubscribeStatus) unsubscribeStatus();
     if (resizeObserver) resizeObserver.disconnect();
@@ -808,26 +1053,31 @@
       </div>
     </div>
 
-    <!-- Candlestick hover crosshair details (compact single line, no wrapping) -->
-    {#if hoverData}
-      <div class="flex items-center gap-2 text-[#5E6D82] whitespace-nowrap text-3xs pl-2">
-        <span>DATE: <strong class="text-[#E6EDF5]">{hoverData.time}</strong></span>
-        <span>O:<strong class="text-[#E6EDF5]">${hoverData.open.toFixed(2)}</strong></span>
-        <span>H:<strong class="text-[#00FF66]">${hoverData.high.toFixed(2)}</strong></span>
-        <span>L:<strong class="text-[#FF3344]">${hoverData.low.toFixed(2)}</strong></span>
-        <span>C:<strong class="text-[#00D2FF]">${hoverData.close.toFixed(2)}</strong></span>
-        <span>V:<strong class="text-[#E6EDF5]">{formatHoverVolume(hoverData.volume)}</strong></span>
+    <!-- Candlestick hover crosshair details (persistent DOM to avoid hover mount/reflow) -->
+    <div class="relative flex-1 min-w-0 flex items-center justify-end pl-2 h-4 overflow-hidden" style="contain: layout style;">
+      <div
+        bind:this={hoverBarEl}
+        class="flex items-center gap-2 text-[#5E6D82] whitespace-nowrap text-3xs opacity-0 pointer-events-none"
+      >
+        <span>DATE: <strong bind:this={hoverDateEl} class="text-[#E6EDF5]">—</strong></span>
+        <span>O:<strong bind:this={hoverOpenEl} class="text-[#E6EDF5]">$0.00</strong></span>
+        <span>H:<strong bind:this={hoverHighEl} class="text-[#00FF66]">$0.00</strong></span>
+        <span>L:<strong bind:this={hoverLowEl} class="text-[#FF3344]">$0.00</strong></span>
+        <span>C:<strong bind:this={hoverCloseEl} class="text-[#00D2FF]">$0.00</strong></span>
+        <span>V:<strong bind:this={hoverVolEl} class="text-[#E6EDF5]">—</strong></span>
       </div>
-    {:else}
-      <div class="text-[#5E6D82] text-3xs whitespace-nowrap hidden sm:block">
+      <div
+        bind:this={hoverIdleEl}
+        class="absolute right-0 text-[#5E6D82] text-3xs whitespace-nowrap hidden sm:block truncate opacity-100"
+      >
         {connState === "CONNECTED" ? "LIVE LAKEHOUSE" : "ENGINE OFFLINE — NO SIMULATED FEED"} &bull; TRIPLE BARRIER METHOD
       </div>
-    {/if}
+    </div>
   </div>
 
   <!-- Lightweight Charts canvas container -->
   <div class="flex-1 relative w-full h-full min-h-[180px] bg-[#06090F]">
-    <div bind:this={chartContainer} class="absolute inset-0 w-full h-full"></div>
+    <div bind:this={chartContainer} class="chart-host absolute inset-0 w-full h-full cursor-crosshair"></div>
     {#if bars.length === 0}
       <div class="absolute inset-0 flex flex-col items-center justify-center bg-[#06090F]/90 text-[#8B98A5] font-mono z-10 pointer-events-none px-4 text-center">
         {#if isLoading}
@@ -849,6 +1099,15 @@
   .text-2xs {
     font-size: 0.6875rem; /* 11px */
     line-height: 0.95rem;
+  }
+
+  .chart-host {
+    contain: layout style paint;
+    touch-action: none;
+  }
+
+  .chart-host :global(.tv-lightweight-charts) {
+    cursor: crosshair;
   }
 
   :global(#tv-attr-logo),

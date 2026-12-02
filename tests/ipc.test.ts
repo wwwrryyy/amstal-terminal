@@ -1429,4 +1429,118 @@ describe("IpcClientService (no-fallback live contract)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("resolves executeJsonRpc in O(1) via single ws.onmessage dispatch, rejects on disconnect, and invalidates candle_refreshes TTLs", async () => {
+    const internal = ipc as any;
+    const sentPayloads: any[] = [];
+    const mockWs = {
+      readyState: 1,
+      send: (raw: string) => {
+        sentPayloads.push(JSON.parse(raw));
+      },
+      addEventListener: () => {
+        throw new Error("addEventListener should not be used per RPC call");
+      },
+      removeEventListener: () => {
+        throw new Error("removeEventListener should not be used per RPC call");
+      },
+    };
+    (globalThis as any).WebSocket ??= { OPEN: 1 };
+    internal.ws = mockWs;
+    internal.connectionState = "CONNECTED";
+
+    const p1 = ipc.executeJsonRpc("get_historical_prices", { ticker: "BA", count: 90, interval: "1d" });
+    const p2 = ipc.executeJsonRpc("get_tick", { ticker: "BA" });
+    expect(sentPayloads.length).toBe(2);
+
+    // Resolve second request out-of-order through single handleInboundMessage path
+    internal.handleInboundMessage({ jsonrpc: "2.0", result: { ticker: "BA", price: 152.5 }, id: sentPayloads[1].id });
+    await expect(p2).resolves.toMatchObject({ result: { ticker: "BA", price: 152.5 } });
+
+    // Disconnect rejects remaining pending RPC immediately without waiting 8s
+    internal.rejectPendingRpcs("WebSocket disconnected");
+    await expect(p1).resolves.toMatchObject({ error: { code: -32000, message: "WebSocket disconnected" } });
+
+    // CONFLATED_STREAM_FRAME candle_refreshes invalidates matching ticker/interval TTLs selectively
+    let baCalls = 0;
+    let nvdaCalls = 0;
+    const rpcSpy = vi.spyOn(ipc, "executeJsonRpc").mockImplementation((method, params) => {
+      if (method === "get_historical_prices") {
+        const sym = String(params?.ticker ?? "").toUpperCase();
+        if (sym === "BA") baCalls += 1;
+        if (sym === "NVDA") nvdaCalls += 1;
+        return Promise.resolve({
+          jsonrpc: "2.0",
+          id: 990 + baCalls + nvdaCalls,
+          result: [{ date: "2026-11-20", open: 150, high: 153, low: 149, close: 152, volume: 1000 }] as any,
+        });
+      }
+      return Promise.resolve({ jsonrpc: "2.0", id: 0, result: {} as any });
+    });
+
+    try {
+      const seenFrames: any[] = [];
+      const unsub = ipc.subscribe((f) => seenFrames.push(f));
+
+      await ipc.fetchHistoricalCandles("BA", "1D", 90);
+      await ipc.fetchHistoricalPrices("BA", 45);
+      await ipc.fetchHistoricalCandles("NVDA", "1D", 90);
+      expect(baCalls).toBe(2);
+      expect(nvdaCalls).toBe(1);
+      expect(seenFrames.some((f) => f.candles_updated?.ticker === "BA" && f.candles_updated?.interval === "1d")).toBe(true);
+
+      // Within 30s TTL: cached no-op
+      await ipc.fetchHistoricalCandles("BA", "1D", 90);
+      await ipc.fetchHistoricalCandles("NVDA", "1D", 90);
+      expect(baCalls).toBe(2);
+      expect(nvdaCalls).toBe(1);
+
+      // Push candle_refreshes for lowercase "ba" -> invalidates BA 1d & hp TTLs only, keeps NVDA cached
+      internal.handleInboundMessage({
+        type: "CONFLATED_STREAM_FRAME",
+        timestamp_ms: Date.now(),
+        candle_refreshes: { ba: ["1d"] },
+      });
+      expect(seenFrames.at(-1)?.candle_refreshes).toEqual({ BA: ["1d"] });
+
+      await ipc.fetchHistoricalCandles("BA", "1D", 90);
+      await ipc.fetchHistoricalPrices("BA", 45);
+      await ipc.fetchHistoricalCandles("NVDA", "1D", 90);
+      expect(baCalls).toBe(4);
+      expect(nvdaCalls).toBe(1);
+
+      // Hourly candle_refreshes selectively invalidates BA 1h without busting BA 1d
+      let ba1hCalls = 0;
+      rpcSpy.mockImplementation((method, params) => {
+        if (method === "get_historical_prices" && String(params?.interval).toLowerCase() === "1h") {
+          ba1hCalls += 1;
+          return Promise.resolve({
+            jsonrpc: "2.0",
+            id: 1200 + ba1hCalls,
+            result: [{ date: 1762800000, open: 150, high: 153, low: 149, close: 152, volume: 1000 }] as any,
+          });
+        }
+        baCalls += 1;
+        return Promise.resolve({
+          jsonrpc: "2.0",
+          id: 1300 + baCalls,
+          result: [{ date: "2026-11-20", open: 150, high: 153, low: 149, close: 152, volume: 1000 }] as any,
+        });
+      });
+      await ipc.fetchHistoricalCandles("BA", "1H", 90);
+      expect(ba1hCalls).toBe(1);
+      internal.handleInboundMessage({
+        type: "CONFLATED_STREAM_FRAME",
+        timestamp_ms: Date.now(),
+        candle_refreshes: { ba: ["1h"] },
+      });
+      await ipc.fetchHistoricalCandles("BA", "1H", 90);
+      await ipc.fetchHistoricalCandles("BA", "1D", 90);
+      expect(ba1hCalls).toBe(2);
+      expect(baCalls).toBe(4);
+      unsub();
+    } finally {
+      rpcSpy.mockRestore();
+    }
+  });
 });

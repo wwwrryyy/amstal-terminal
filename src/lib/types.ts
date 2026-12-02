@@ -100,6 +100,11 @@ export interface ConflatedStreamFrame {
   ticks?: Record<string, TickData>;
   signals?: Record<string, QARESignalFrame>;
   macro_regime?: MacroRegimeData;
+  candle_refreshes?: Record<string, string[]>;
+  candles_updated?: {
+    ticker: string;
+    interval: string;
+  };
 }
 
 export interface ParsedMnemonicCommand {

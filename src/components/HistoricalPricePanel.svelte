@@ -50,8 +50,22 @@
     unsubscribeStatus = ipcService.subscribeStatus((st) => {
       connState = st;
     });
-    unsubscribeIpc = ipcService.subscribe(() => {
+    unsubscribeIpc = ipcService.subscribe((frame) => {
       const sym = ticker;
+      const upper = sym.toUpperCase();
+      if (frame.candle_refreshes && frame.candle_refreshes[upper]?.includes("1d")) {
+        const reqId = ++activeRequestSeq;
+        ipcService.fetchHistoricalPrices(sym, 45, true).then((fresh) => {
+          if (reqId === activeRequestSeq && sym === ticker) {
+            const latest = ipcService.getHistoricalPrices(sym, 45);
+            const chosen = latest.length > 0 ? latest : fresh;
+            if (chosen && chosen.length > 0 && rowsHaveChanged(priceRows, chosen)) {
+              priceRows = chosen;
+            }
+          }
+        });
+        return;
+      }
       const latest = ipcService.getHistoricalPrices(sym, 45);
       if (latest.length > 0 && rowsHaveChanged(priceRows, latest)) {
         priceRows = latest;
